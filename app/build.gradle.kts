@@ -65,6 +65,8 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // Same budget as android:largeHeap on the phone, so memory regressions fail here first.
+        unitTests.all { it.maxHeapSize = "512m" }
     }
 }
 

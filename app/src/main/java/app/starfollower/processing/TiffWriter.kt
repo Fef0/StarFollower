@@ -84,7 +84,7 @@ class TiffWriter {
 
     companion object {
         /** 16-bit RGB TIFF of a [0,1] image (linear or display-referred). */
-        fun writeRgb16(out: OutputStream, img: RgbImage, software: String = "StarFollower") {
+        fun writeRgb16(out: OutputStream, img: RgbImage, software: String = "StarFollower", scale: Float = 1f) {
             val w = img.width; val h = img.height
             TiffWriter()
                 .long(256, w.toLong()).long(257, h.toLong())
@@ -97,7 +97,7 @@ class TiffWriter {
                         row.clear()
                         for (x in 0 until w) {
                             val i = y * w + x
-                            row.putShort(q16(img.r[i])); row.putShort(q16(img.g[i])); row.putShort(q16(img.b[i]))
+                            row.putShort(q16(img.r[i] * scale)); row.putShort(q16(img.g[i] * scale)); row.putShort(q16(img.b[i] * scale))
                         }
                         os.write(row.array())
                     }

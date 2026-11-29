@@ -32,6 +32,8 @@ class DevelopResult(val display: RgbImage, val linear: RgbImage?, val skyWeight:
 
 /** Turns a stacked CFA master into the final picture. Re-runnable for the re-process editor. */
 object Develop {
+    /** Normalised level above which a RAW channel is considered clipped. */
+    private const val CLIP = 0.985f
 
     fun run(
         master: CfaImage,
@@ -41,6 +43,8 @@ object Develop {
         p: DevelopParams,
         enhancer: RgbEnhancer? = null,
         keepLinear: Boolean = false,
+        /** Receives the linear, gradient-corrected image before denoise (write it out immediately). */
+        onLinear: ((RgbImage) -> Unit)? = null,
         progress: (String, Float) -> Unit = { _, _ -> },
     ): DevelopResult {
         val log = ArrayList<String>()
@@ -55,8 +59,22 @@ object Develop {
             WhiteBalanceMode.KELVIN -> cal.daylightColorMatrix()?.let { ColorPipeline.neutralFor(it, ColorPipeline.kelvinToXyz(p.kelvin)) } ?: asShotNeutral
             WhiteBalanceMode.CUSTOM -> floatArrayOf(1f / p.customGains[0], 1f / p.customGains[1], 1f / p.customGains[2])
         } ?: floatArrayOf(1f, 1f, 1f)
+        // Clipped highlights (star cores, lights): any channel at the sensor's white level means
+        // the true colour is unknown, so render them neutral instead of the magenta/cyan casts
+        // white balance would otherwise create.
+        val clipped = java.util.BitSet(img.size)
+        for (i in 0 until img.size) if (img.r[i] >= CLIP || img.g[i] >= CLIP || img.b[i] >= CLIP) clipped.set(i)
         val m = ColorPipeline.cameraToSrgb(cal, neutral)
         ColorPipeline.apply(img, m)
+        var nClipped = 0
+        var i0 = clipped.nextSetBit(0)
+        while (i0 >= 0) {
+            val v = max(img.r[i0], max(img.g[i0], img.b[i0]))
+            img.r[i0] = v; img.g[i0] = v; img.b[i0] = v
+            nClipped++
+            i0 = clipped.nextSetBit(i0 + 1)
+        }
+        if (nClipped > 0) log.add("$nClipped clipped pixels neutralised")
         if (p.exposureStops != 0f) {
             val g = Math.pow(2.0, p.exposureStops.toDouble()).toFloat()
             for (c in img.channels()) for (i in c.indices) c[i] *= g
@@ -74,6 +92,7 @@ object Develop {
             if (p.neutralizeBackground) BackgroundExtraction.neutralize(img, skyWeight)
         }
         val linear = if (keepLinear) img.copy() else null
+        onLinear?.invoke(img)
 
         progress("Denoising", 0.4f)
         var work = img

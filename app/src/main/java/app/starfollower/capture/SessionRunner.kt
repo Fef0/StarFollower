@@ -171,21 +171,30 @@ class SessionRunner(
         // 3. Calibration frame (ETTR).
         if (profile.autoCalibrate && profile.iso == 0 || profile.mode == ShootMode.MOON && profile.autoCalibrate) {
             update { it.copy(phase = Phase.Calibrating) }
-            val probeExp = if (profile.mode == ShootMode.MOON) expNs else minOf(expNs, 4_000_000_000L)
-            val f = camera.captureRaw(shot(probeExp, iso))
-            val cal = FloatArray(f.meta.width * f.meta.height)
-            Calibration.calibrate(f.data, f.meta, cal)
-            val luma = Calibration.superpixelLuma(cal, f.meta.width, f.meta.height)
-            if (profile.mode == ShootMode.MOON) {
-                val hi = Stats.percentile(luma, 0.999)
-                val (e2, i2) = ExposurePlanner.calibrateBright(expNs, iso, hi, lens)
+            // Iterate: a clipped probe says nothing about how much too bright it is.
+            for (attempt in 0 until 4) {
+                if (stopRequested) break
+                val probeExp = if (profile.mode == ShootMode.MOON) expNs else minOf(expNs, 4_000_000_000L)
+                val f = camera.captureRaw(shot(probeExp, iso))
+                val cal = FloatArray(f.meta.width * f.meta.height)
+                Calibration.calibrate(f.data, f.meta, cal)
+                val luma = Calibration.superpixelLuma(cal, f.meta.width, f.meta.height)
+                val (e2, i2) = if (profile.mode == ShootMode.MOON) {
+                    val actual = f.meta.exposureNs.toDouble().coerceAtLeast(1.0) * f.meta.iso.coerceAtLeast(1)
+                    ExposurePlanner.calibrateBright(expNs, iso, (Stats.percentile(luma, 0.999) * (expNs.toDouble() * iso / actual)).toFloat(), lens)
+                } else {
+                    // Normalise by what the sensor really used (HALs may apply new settings a
+                    // frame late), then predict the background at the planned exposure/ISO.
+                    val raw = Stats.medianSigma(luma).first
+                    val actual = f.meta.exposureNs.toDouble().coerceAtLeast(1.0) * f.meta.iso.coerceAtLeast(1)
+                    val bg = if (raw > 0.9f) 8f else (raw * (expNs.toDouble() * iso / actual)).toFloat()
+                    ExposurePlanner.calibrate(expNs, iso, bg, lens, lens.maxExposureNs).also { (e, i) ->
+                        if (e != expNs || i != iso) msg("Sky background %.1f%% → ISO %d, %s".format(raw * 100, i, formatExp(e)))
+                    }
+                }
+                val converged = e2 == expNs && i2 == iso
                 expNs = e2; iso = i2
-            } else {
-                // Scale the background measured at the probe exposure to the real exposure.
-                val bg = Stats.medianSigma(luma).first * (expNs.toFloat() / probeExp)
-                val (e2, i2) = ExposurePlanner.calibrate(expNs, iso, bg, lens, lens.maxExposureNs)
-                if (e2 != expNs || i2 != iso) msg("Sky background %.1f%% → ISO %d, %.1f s".format(bg * 100, i2, e2 / 1e9))
-                expNs = e2; iso = i2
+                if (converged) break
             }
             update { it.copy(exposureNs = expNs, iso = iso) }
         }
@@ -373,7 +382,15 @@ class SessionRunner(
         val enhancer = if (profile.useMl) ModelRegistry.list(context).firstOrNull { it.kind == "denoise" }?.let { NeuralEnhancer.create(context, it) } else null
         enhancer?.let { log.add("Neural enhancer: ${it.spec.name} on ${it.accelerator}") }
         val dp = developParams(profile)
-        val dev = Develop.run(master, lens.colorCalibration, meta0.neutral, skyCells, cw, ch, dp, enhancer, keepLinear = profile.saveTiff, progress = progress)
+        val name = "StarFollower_${dir.name}"
+        val dev = Develop.run(master, lens.colorCalibration, meta0.neutral, skyCells, cw, ch, dp, enhancer, progress = progress,
+            onLinear = if (!profile.saveTiff) null else { lin ->
+                // Written immediately in 16 bits, normalised, without keeping a copy in memory.
+                val top = max(1e-6f, Stats.percentile(lin.luminance(), 0.9999))
+                runCatching {
+                    MediaExport.saveFile(context, "${name}_linear.tif", "image/tiff") { os -> TiffWriter.writeRgb16(os, lin, scale = 1f / top) }
+                }
+            })
         enhancer?.close()
         log.addAll(dev.log)
 
@@ -382,7 +399,6 @@ class SessionRunner(
         val argb = Stretch.toArgb(dev.display)
         val (px, bw, bh) = rotateArgb(argb, dev.display.width, dev.display.height, rotation)
         val bmp = Bitmap.createBitmap(px, bw, bh, Bitmap.Config.ARGB_8888)
-        val name = "StarFollower_${dir.name}"
         val exif = MediaExport.ExifInfo(
             exposureSec = totalExp, iso = iso, focalMm = lens.focalMm, fNumber = lens.fNumber,
             description = "${profile.name}: $used × %.1f s, ISO %d, %s".format(expNs / 1e9, iso, lens.displayName),
@@ -396,11 +412,7 @@ class SessionRunner(
                         totalExp, iso, dngOrientation(rotation))
                 }
             }
-            dev.linear?.let { lin ->
-                val top = max(1e-6f, Stats.percentile(lin.luminance(), 0.9999))
-                for (c in lin.channels()) for (i in c.indices) c[i] = (c[i] / top).coerceIn(0f, 1f)
-                MediaExport.saveFile(context, "${name}_linear.tif", "image/tiff") { os -> TiffWriter.writeRgb16(os, lin) }
-            }
+
             if (!profile.keepRawsForReprocess) File(dir, "frames").deleteRecursively()
             u
         }
@@ -411,6 +423,8 @@ class SessionRunner(
         if (settings.vibrateOnDone) vibrate()
         update { it.copy(phase = Phase.Done(dir, uri), result = bmp) }
     }
+
+    private fun formatExp(ns: Long) = if (ns >= 1_000_000_000L) "%.1f s".format(ns / 1e9) else "1/%d s".format((1e9 / ns).toInt())
 
     private val motionIndices = HashSet<Int>()
     private fun markMotion(frames: List<FrameRecord>, index: Int) {

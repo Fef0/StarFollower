@@ -62,7 +62,7 @@ object ExposurePlanner {
     fun calibrate(expNs: Long, iso: Int, background: Float, lens: CameraLens, maxExpNs: Long): Pair<Long, Int> {
         val target = 0.10f
         if (background <= 0f) return Pair(expNs, iso)
-        val ratio = target / background
+        val ratio = (target / background).coerceIn(1f / 8f, 8f)
         if (ratio in 0.6f..1.8f) return Pair(expNs, iso)
         val isoMax = minOf(lens.isoRange?.upper ?: 6400, lens.maxAnalogIso ?: Int.MAX_VALUE)
         val isoMin = lens.isoRange?.lower ?: 50
@@ -71,11 +71,13 @@ object ExposurePlanner {
             val newIso = (iso * ratio).roundToInt().coerceIn(isoMin, max(isoMin, isoMax))
             Pair(expNs, newIso)
         } else {
-            // Too bright (light pollution / Moon): shorten exposure first, then ISO.
-            val newExp = max(lens.exposureRangeNs?.lower ?: 100_000L, (expNs * ratio).toLong()).coerceAtMost(maxExpNs)
-            val achieved = newExp.toFloat() / expNs
-            val newIso = if (achieved > ratio * 1.2f) (iso * ratio / achieved).roundToInt().coerceIn(isoMin, isoMax) else iso
-            Pair(newExp, newIso)
+            // Too bright (light pollution / Moon / twilight): lower ISO towards the sensor's
+            // base first (keeps the long exposure that collects faint stars), then shorten.
+            val newIso = max(isoMin, (iso * ratio).roundToInt())
+            val isoGot = newIso.toFloat() / iso
+            val rest = ratio / isoGot
+            val newExp = if (rest < 0.95f) max(lens.exposureRangeNs?.lower ?: 100_000L, (expNs * rest).toLong()).coerceAtMost(maxExpNs) else expNs
+            Pair(newExp, newIso.coerceIn(isoMin, max(isoMin, isoMax)))
         }
     }
 

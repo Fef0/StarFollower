@@ -29,6 +29,7 @@ import app.starfollower.device.DeviceQuirks
 import app.starfollower.processing.FrameMeta
 import app.starfollower.processing.ShadingMap
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -117,7 +118,8 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
     @Volatile var lastPreviewResult: CaptureResult? = null
         private set
 
-    @Volatile private var pendingImage: CompletableDeferred<Image>? = null
+    /** RAW images as they arrive; matched to capture results by sensor timestamp. */
+    private val rawImages = Channel<Image>(Channel.UNLIMITED)
 
     private val previewRenderer = PreviewRenderer()
 
@@ -148,9 +150,8 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
         if (lens.rawCapable && rawSize != null) {
             val raw = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2)
             raw.setOnImageAvailableListener({ r ->
-                val img = r.acquireNextImage() ?: return@setOnImageAvailableListener
-                val p = pendingImage
-                if (p != null && !p.isCompleted) p.complete(img) else img.close()
+                val img = runCatching { r.acquireNextImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                if (rawImages.trySend(img).isFailure) img.close()
             }, imgHandler)
             rawReader = raw
             outputs.add(raw.surface)
@@ -273,8 +274,8 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
         }
         if (Build.VERSION.SDK_INT >= 28) b.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_OFF)
 
-        val imageDef = CompletableDeferred<Image>()
-        pendingImage = imageDef
+        // Drop stale images from earlier requests.
+        while (true) { val old = rawImages.tryReceive().getOrNull() ?: break; old.close() }
         val resultDef = CompletableDeferred<TotalCaptureResult>()
         sess.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
@@ -282,13 +283,22 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
             }
             override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
                 resultDef.completeExceptionally(IllegalStateException("Capture failed (reason ${failure.reason})"))
-                imageDef.cancel()
             }
         }, camHandler)
 
         val timeoutMs = exp / 1_000_000 + 15_000
         val result = withTimeout(timeoutMs) { resultDef.await() }
-        val image = withTimeout(10_000) { imageDef.await() }
+        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+        val image = withTimeout(10_000) {
+            var img: Image
+            while (true) {
+                img = rawImages.receive()
+                if (ts == null || img.timestamp == ts) break
+                Log.w(TAG, "Discarding RAW image ts=${img.timestamp}, waiting for $ts")
+                img.close()
+            }
+            img
+        }
         try {
             val w = image.width; val h = image.height
             val plane = image.planes[0]
@@ -307,7 +317,6 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
             return CapturedFrame(data, metaFrom(result, w, h, l), shadingFrom(result), result)
         } finally {
             image.close()
-            pendingImage = null
         }
     }
 

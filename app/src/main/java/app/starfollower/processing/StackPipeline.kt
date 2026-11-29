@@ -130,7 +130,7 @@ class StackPipeline(
             for (f in frames) {
                 when {
                     f.motionFlag -> reject(f, "moved during exposure")
-                    align && config.alignMode == AlignMode.STARS && f.stars.size < 0.4f * medCount -> reject(f, "few stars (${f.stars.size})")
+                    align && config.alignMode == AlignMode.STARS && medCount >= MIN_STARS_TO_ALIGN && f.stars.size < 0.4f * medCount -> reject(f, "few stars (${f.stars.size})")
                     align && config.alignMode == AlignMode.STARS && !medFwhm.isNaN() && !f.fwhm.isNaN() && f.fwhm > 1.6 * medFwhm -> reject(f, "blurred (FWHM %.1f)".format(f.fwhm))
                     f.background > medBg + 8 * max(medNoise, 1e-5f) && f.background > 1.5f * medBg -> reject(f, "bright sky (light/cloud)")
                 }
@@ -150,7 +150,12 @@ class StackPipeline(
         note("Reference frame #${ref.index} (${ref.stars.size} stars, FWHM %.2f)".format(ref.fwhm))
 
         // 5. Register (ordered by distance in time from the reference, chaining priors).
-        if (align) {
+        val alignable = config.alignMode == AlignMode.DISK_CENTROID || ref.stars.size >= MIN_STARS_TO_ALIGN
+        if (align && !alignable) {
+            note("Only ${ref.stars.size} stars detected — stacking without alignment (landscape / cloudy sky)")
+            live.forEach { it.transform = Affine.IDENTITY }
+        }
+        if (align && alignable) {
             ref.transform = Affine.IDENTITY
             val byIndex = live.sortedBy { it.index }
             val refPos = byIndex.indexOf(ref)
@@ -265,6 +270,11 @@ class StackPipeline(
             f.alignedFile = af
             seg?.addFrame(seg.blockMeans(warped), seg.blockMeans(src))
         }
+    }
+
+    companion object {
+        /** Fewer stars than this in the reference frame: alignment is not attempted. */
+        const val MIN_STARS_TO_ALIGN = 8
     }
 
     private fun reject(f: FrameRecord, why: String) {
