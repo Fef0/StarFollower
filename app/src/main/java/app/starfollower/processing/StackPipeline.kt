@@ -1,0 +1,251 @@
+package app.starfollower.processing
+
+import java.io.File
+import kotlin.math.max
+
+enum class ForegroundMode(val label: String) {
+    /** Sky aligned on stars, foreground stacked unaligned, merged by the segmenter. */
+    AUTO_MERGE("Sky + foreground"),
+    /** Everything aligned on stars (no foreground in frame, or a tracking mount). */
+    SKY_ONLY("Sky only"),
+    /** No alignment at all (tracking mount, or foreground-priority shots). */
+    NO_ALIGN("No alignment"),
+}
+
+/** One captured light frame and everything measured about it. */
+class FrameRecord(
+    val index: Int,
+    val rawFile: File,
+    val meta: FrameMeta,
+) {
+    var stars: List<Star> = emptyList()
+    var background = 0f
+    var noise = 0f
+    var fwhm = Double.NaN
+    var transform: Transform2D? = null
+    var inliers = 0
+    var rejected = false
+    var rejectReason: String? = null
+    var calibratedFile: File? = null
+    var alignedFile: File? = null
+    /** Frame flagged by the motion sensor during exposure (tripod bumped). */
+    var motionFlag = false
+}
+
+/** Camera2 lens shading gain map: rows × cols × 4 gains [R, Geven, Godd, B]. */
+class ShadingMap(val cols: Int, val rows: Int, val gains: FloatArray)
+
+data class StackConfig(
+    val method: StackMethod = StackMethod.AUTO,
+    val kappaLow: Float = 3f,
+    val kappaHigh: Float = 2.5f,
+    val foreground: ForegroundMode = ForegroundMode.AUTO_MERGE,
+    val rejectBadFrames: Boolean = true,
+    val hotPixelRepair: Boolean = true,
+    val applyLensShading: Boolean = true,
+    val shadingStrength: Float = 1f,
+    val weightFrames: Boolean = true,
+    val kernel: Warp.Kernel = Warp.Kernel.BICUBIC,
+    /** Lucky imaging: keep only the sharpest fraction of frames (1 = keep all). */
+    val keepBestFraction: Float = 1f,
+    val keepWorkFiles: Boolean = false,
+)
+
+class StackResult(
+    val master: CfaImage,
+    /** Per-cell sky weights from the segmenter (null when not merged). */
+    val skyCells: FloatArray?,
+    val cellsW: Int,
+    val cellsH: Int,
+    val usedFrames: Int,
+    val totalFrames: Int,
+    val referenceIndex: Int,
+    val totalExposureSec: Double,
+    val log: List<String>,
+)
+
+/**
+ * The full multi-frame pipeline (calibrate → measure → reject → register → warp → robust stack
+ * → sky/foreground merge → flat-field). Pure JVM code; the Android layer only feeds frames.
+ */
+class StackPipeline(
+    private val workDir: File,
+    private val config: StackConfig,
+    private val progress: (stage: String, fraction: Float) -> Unit = { _, _ -> },
+) {
+    private val log = ArrayList<String>()
+    private fun note(s: String) { log.add(s) }
+
+    fun run(frames: List<FrameRecord>, darks: List<Pair<File, FrameMeta>>, shading: ShadingMap?): StackResult {
+        require(frames.isNotEmpty()) { "No frames" }
+        workDir.mkdirs()
+        val meta0 = frames[0].meta
+        val w = meta0.width; val h = meta0.height
+        val cfa = meta0.cfa
+
+        // 1. Master dark and hot pixel map.
+        var masterDark: FloatArray? = null
+        if (darks.isNotEmpty()) {
+            progress("Building master dark", 0f)
+            val method = if (darks.size >= 3) StackMethod.MEDIAN else StackMethod.MEAN
+            masterDark = Stacker(method).stack(darks.map { RawDarkSource(it.first, it.second) }) { progress("Building master dark", it) }
+            note("Master dark from ${darks.size} frames")
+        }
+        var hot: IntArray? = null
+        if (config.hotPixelRepair && masterDark != null) {
+            hot = Calibration.hotPixelsFromDark(masterDark)
+            note("Hot pixels (dark): ${hot.size}")
+        }
+
+        // 2. Calibrate every frame, measure stars and background.
+        if (config.hotPixelRepair && hot == null && frames.size >= 2) {
+            hot = hotPixelsFromLights(frames.take(2), w, h, cfa)
+            note("Hot pixels (lights): ${hot.size}")
+        }
+        calibrateAll(frames, w, h, masterDark, hot)
+        @Suppress("UNUSED_VALUE")
+        masterDark = null
+
+        // 3. Frame rejection on star count, FWHM and sky brightness (clouds, wind, headlights).
+        val align = config.foreground != ForegroundMode.NO_ALIGN
+        if (config.rejectBadFrames && frames.size >= 4) {
+            val counts = frames.map { it.stars.size.toFloat() }.toFloatArray()
+            val medCount = Stats.medianInPlace(counts.copyOf())
+            val fw = frames.map { it.fwhm }.filter { !it.isNaN() }.map { it.toFloat() }.toFloatArray()
+            val medFwhm = if (fw.isEmpty()) Float.NaN else Stats.medianInPlace(fw.copyOf())
+            val bgs = frames.map { it.background }.toFloatArray()
+            val medBg = Stats.medianInPlace(bgs.copyOf())
+            val noises = frames.map { it.noise }.toFloatArray()
+            val medNoise = Stats.medianInPlace(noises.copyOf())
+            for (f in frames) {
+                when {
+                    f.motionFlag -> reject(f, "moved during exposure")
+                    align && f.stars.size < 0.4f * medCount -> reject(f, "few stars (${f.stars.size})")
+                    align && !medFwhm.isNaN() && !f.fwhm.isNaN() && f.fwhm > 1.6 * medFwhm -> reject(f, "blurred (FWHM %.1f)".format(f.fwhm))
+                    f.background > medBg + 8 * max(medNoise, 1e-5f) && f.background > 1.5f * medBg -> reject(f, "bright sky (light/cloud)")
+                }
+            }
+        }
+        if (config.keepBestFraction < 1f) {
+            val live = frames.filter { !it.rejected }
+            val keepN = max(1, (live.size * config.keepBestFraction).toInt())
+            live.sortedBy { if (it.fwhm.isNaN()) Double.MAX_VALUE else it.fwhm }.drop(keepN).forEach { reject(it, "lucky-imaging cut") }
+        }
+        var live = frames.filter { !it.rejected }
+        if (live.isEmpty()) { frames.forEach { it.rejected = false }; live = frames }
+
+        // 4. Reference = sharpest frame with many stars.
+        val ref = live.maxBy { f -> f.stars.size / max(1.0, if (f.fwhm.isNaN()) 10.0 else f.fwhm).let { it * it } }
+        note("Reference frame #${ref.index} (${ref.stars.size} stars, FWHM %.2f)".format(ref.fwhm))
+
+        // 5. Register (ordered by distance in time from the reference, chaining priors).
+        if (align) {
+            ref.transform = Affine.IDENTITY
+            val byIndex = live.sortedBy { it.index }
+            val refPos = byIndex.indexOf(ref)
+            for (dir in listOf(-1, 1)) {
+                var prior: Transform2D? = Affine.IDENTITY
+                var i = refPos + dir
+                while (i in byIndex.indices) {
+                    val f = byIndex[i]
+                    val r = Registration.register(ref.stars, f.stars, w, h, prior = prior)
+                    if (r == null) reject(f, "registration failed")
+                    else { f.transform = r.transform; f.inliers = r.inliers; prior = r.transform }
+                    i += dir
+                }
+            }
+            live = live.filter { !it.rejected }
+        }
+        note("Using ${live.size}/${frames.size} frames")
+
+        // 6. Warp + segmentation statistics.
+        val merge = config.foreground == ForegroundMode.AUTO_MERGE && align && live.size >= 4
+        val seg = if (merge) SkySegmenter(w, h, cell = 32) else null
+        warpAll(live, w, h, align, seg)
+
+        // 7. Robust stacking.
+        val weights = if (config.weightFrames) {
+            val ws = live.map { 1f / max(1e-10f, it.noise * it.noise) }
+            val mx = ws.max(); FloatArray(live.size) { ws[it] / mx }
+        } else null
+        val stacker = Stacker(config.method, config.kappaLow, config.kappaHigh)
+        val sky = stacker.stack(live.map { EncodedFrameFile(it.alignedFile!!, w, h) }, weights) { progress("Stacking sky", it) }
+        var skyCells: FloatArray? = null
+        val master = sky
+        if (seg != null) {
+            val ground = stacker.stack(live.map { EncodedFrameFile(it.calibratedFile!!, w, h) }, weights) { progress("Stacking foreground", it) }
+            skyCells = seg.skyWeightCells()
+            seg.blendInto(skyCells, master, ground)
+            val groundFrac = skyCells.count { it < 0.5f }.toFloat() / skyCells.size
+            note("Foreground detected in %.0f%% of the frame".format(groundFrac * 100))
+        }
+        // Fill remaining NaN (edges outside every aligned frame) with the unaligned reference.
+        if (master.any { it.isNaN() }) {
+            val refCal = EncodedFrameFile(ref.calibratedFile!!, w, h).readAll()
+            for (i in master.indices) if (master[i].isNaN()) master[i] = refCal[i]
+        }
+
+        val img = CfaImage(w, h, cfa, master)
+        if (config.applyLensShading && shading != null) {
+            Calibration.applyShadingMap(img, shading.gains, shading.cols, shading.rows, config.shadingStrength)
+            note("Lens shading flat applied (${shading.cols}×${shading.rows})")
+        }
+
+        if (!config.keepWorkFiles) for (f in frames) { f.calibratedFile?.delete(); if (f.alignedFile != f.calibratedFile) f.alignedFile?.delete() }
+        val totalExp = live.sumOf { it.meta.exposureNs } / 1e9
+        progress("Stacked", 1f)
+        return StackResult(img, skyCells, seg?.gw ?: 0, seg?.gh ?: 0, live.size, frames.size, ref.index, totalExp, log)
+    }
+
+    private fun hotPixelsFromLights(sample: List<FrameRecord>, w: Int, h: Int, cfa: CfaPattern): IntArray {
+        val raw = ShortArray(w * h)
+        val cals = sample.map { f ->
+            RawFile.read(f.rawFile, w * h, raw)
+            FloatArray(w * h).also { Calibration.calibrate(raw, f.meta, it) }
+        }
+        return Calibration.hotPixelsFromLights(cals, w, h, cfa)
+    }
+
+    private fun calibrateAll(frames: List<FrameRecord>, w: Int, h: Int, dark: FloatArray?, hot: IntArray?) {
+        val raw = ShortArray(w * h)
+        val cal = FloatArray(w * h)
+        val lumaW = w / 2; val lumaH = h / 2
+        val luma = FloatArray(lumaW * lumaH)
+        for ((k, f) in frames.withIndex()) {
+            progress("Calibrating", k.toFloat() / frames.size)
+            RawFile.read(f.rawFile, w * h, raw)
+            Calibration.calibrate(raw, f.meta, cal, dark, 1f, hot)
+            val cf = File(workDir, "cal_%04d.e16".format(f.index))
+            EncodedFrameFile.write(cf, cal, w, h)
+            f.calibratedFile = cf
+            Calibration.superpixelLuma(cal, w, h, luma)
+            val bg = BackgroundMap.estimate(luma, lumaW, lumaH, cell = 64)
+            f.background = bg.globalLevel
+            f.noise = bg.globalSigma
+            // Star positions in full-resolution CFA coordinates.
+            f.stars = StarDetector.detect(luma, lumaW, lumaH, StarDetector.Params(maxStars = 250), bg)
+                .map { it.copy(x = it.x * 2 + 0.5, y = it.y * 2 + 0.5, fwhm = it.fwhm * 2) }
+            f.fwhm = StarDetector.medianFwhm(f.stars)
+        }
+    }
+
+    private fun warpAll(live: List<FrameRecord>, w: Int, h: Int, align: Boolean, seg: SkySegmenter?) {
+        val warped = FloatArray(w * h)
+        for ((k, f) in live.withIndex()) {
+            progress("Aligning", k.toFloat() / live.size)
+            if (!align) { f.alignedFile = f.calibratedFile; continue }
+            val src = EncodedFrameFile(f.calibratedFile!!, w, h).readAll()
+            Warp.warpCfa(src, w, h, f.transform ?: Affine.IDENTITY, warped, config.kernel)
+            val af = File(workDir, "aln_%04d.e16".format(f.index))
+            EncodedFrameFile.write(af, warped, w, h)
+            f.alignedFile = af
+            seg?.addFrame(seg.blockMeans(warped), seg.blockMeans(src))
+        }
+    }
+
+    private fun reject(f: FrameRecord, why: String) {
+        if (f.rejected) return
+        f.rejected = true; f.rejectReason = why
+        note("Frame #${f.index} rejected: $why")
+    }
+}
