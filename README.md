@@ -30,7 +30,7 @@ processing. While you shoot, you watch faint stars appear in a live stack ("Kepl
 | Planner | Twilight, Moon phase and rise/set, Milky Way core window, altitude chart, NPF limits per lens |
 | Lenses | One entry per lens role; duplicate paths to the same module (logical, physical, hidden IDs) and 2 MP mono/depth helpers are filtered out |
 | Sensor lab | Full Camera2 dump of every camera, including hidden IDs and physical sub-cameras; JSON export for adding phones. Sessions can be shared as a report |
-| Comfort | Red night mode, auto-dim during capture, thermal pause, storage guard, vibration when done |
+| Comfort | Full screen by default (toggle in Settings), red night mode, auto-dim during capture, thermal pause, storage guard, vibration when done |
 
 ## OnePlus 9 Pro hardware (research)
 

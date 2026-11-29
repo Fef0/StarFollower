@@ -230,6 +230,7 @@ private fun sensorJson(vm: MainViewModel): JSONObject = JSONObject().apply {
 fun SettingsScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     val red by vm.redMode.collectAsState()
+    val full by vm.fullscreen.collectAsState()
     var dim by remember { mutableStateOf(vm.settings.dimDuringCapture) }
     var overlay by remember { mutableStateOf(vm.settings.showOverlay) }
     var gps by remember { mutableStateOf(vm.settings.addLocationToExif) }
@@ -241,6 +242,7 @@ fun SettingsScreen(vm: MainViewModel) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
             SectionTitle("Display")
             LabeledSwitch("Red night mode", red, { vm.toggleRed() }, "Keeps your eyes dark-adapted")
+            LabeledSwitch("Full screen", full, { vm.setFullscreen(it) }, "Hide status and navigation bars; swipe from an edge to show them")
             LabeledSwitch("Dim screen while capturing", dim, { dim = it; vm.settings.dimDuringCapture = it })
             LabeledSwitch("Sky targets overlay", overlay, { overlay = it; vm.settings.showOverlay = it }, "Milky Way core, Moon, pole in the viewfinder")
             LabeledSwitch("Vibrate when done", vibrate, { vibrate = it; vm.settings.vibrateOnDone = it })

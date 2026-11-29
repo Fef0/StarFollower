@@ -27,6 +27,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import app.starfollower.capture.Phase
 import app.starfollower.ui.CameraScreen
 import app.starfollower.ui.GuideScreen
@@ -59,6 +62,8 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val red by vm.redMode.collectAsState()
+            val fullscreen by vm.fullscreen.collectAsState()
+            LaunchedEffect(fullscreen) { applyFullscreen(fullscreen) }
             val screen by vm.screen.collectAsState()
             val granted by vm.hasPermission.collectAsState()
             val toast by vm.toast.collectAsState()
@@ -109,6 +114,20 @@ class MainActivity : ComponentActivity() {
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun applyFullscreen(on: Boolean) {
+        val c = WindowCompat.getInsetsController(window, window.decorView)
+        if (on) {
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
+        } else c.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    /** Bars come back after dialogs, permission prompts and app switches; hide them again. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyFullscreen(vm.fullscreen.value)
     }
 
     override fun onPause() { super.onPause(); vm.onPause() }

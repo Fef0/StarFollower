@@ -59,6 +59,10 @@ class AppSettings(context: Context) {
     var redMode: Boolean
         get() = prefs.getBoolean("red", false)
         set(v) = prefs.edit().putBoolean("red", v).apply()
+    /** Hide the status and navigation bars (swipe from an edge to show them briefly). */
+    var fullscreen: Boolean
+        get() = prefs.getBoolean("fullscreen", true)
+        set(v) = prefs.edit().putBoolean("fullscreen", v).apply()
     var dimDuringCapture: Boolean
         get() = prefs.getBoolean("dim", true)
         set(v) = prefs.edit().putBoolean("dim", v).apply()

@@ -81,6 +81,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val profiles = MutableStateFlow(profileStore.load())
     val currentProfile = MutableStateFlow(profiles.value.firstOrNull { it.id == settings.profileId } ?: profiles.value.first())
     val redMode = MutableStateFlow(settings.redMode)
+    val fullscreen = MutableStateFlow(settings.fullscreen)
     val focus = MutableStateFlow<FocusSetting>(if (settings.focusDiopters > 0f) FocusSetting.Diopters(settings.focusDiopters) else FocusSetting.Infinity)
     val focusInfo = MutableStateFlow(FocusInfo(Double.NaN, 0, emptyList(), false))
     val previewBoost = MutableStateFlow(settings.previewBoost)
@@ -222,6 +223,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setBoost(v: Float) { previewBoost.value = v; settings.previewBoost = v; restartPreview() }
 
+    fun setFullscreen(on: Boolean) { fullscreen.value = on; settings.fullscreen = on }
     fun toggleRed() { redMode.value = !redMode.value; settings.redMode = redMode.value }
 
     fun setFocus(f: FocusSetting) {
