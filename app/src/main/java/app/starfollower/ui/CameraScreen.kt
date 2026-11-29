@@ -102,8 +102,8 @@ fun CameraScreen(vm: MainViewModel) {
                 LazyRow(Modifier.weight(1f)) {
                     items(lenses.size) { i ->
                         val l = lenses[i]
-                        if (l.role == LensRole.FRONT) return@items
-                        Chip(l.role.label + if (!l.rawCapable) " (no RAW)" else "", l == lens, { if (!active) vm.openLens(l) }, Modifier.padding(end = 6.dp))
+                        if (l.role == LensRole.FRONT || l.role == LensRole.MONO) return@items
+                        Chip("${l.role.label} %.0fmm".format(l.equivFocalMm) + if (!l.rawCapable) " (no RAW)" else "", l == lens, { if (!active) vm.openLens(l) }, Modifier.padding(end = 6.dp))
                     }
                 }
                 SmallButton(if (red) "☾ Red" else "☾", { vm.toggleRed() })
@@ -112,8 +112,9 @@ fun CameraScreen(vm: MainViewModel) {
             // Plan summary.
             plan?.let { p ->
                 val frames = if (p.frames == 0) "∞" else p.frames.toString()
+                val total = if (p.frames == 0) "until stopped" else "≈ " + formatDuration(p.frames * p.exposureNs / 1e9) + " total"
                 Text(
-                    "${profile.name} · $frames × ${formatExposure(p.exposureNs)} · ISO ${p.iso} · NPF %.1fs · max %.0fs".format(p.npfSec, p.hardwareMaxSec),
+                    "${profile.name} · $frames × ${formatExposure(p.exposureNs)} · ISO ${p.iso} · $total · NPF %.1fs · max %.1fs".format(p.npfSec, p.hardwareMaxSec),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp),
                 )
             }
@@ -170,7 +171,7 @@ fun CameraScreen(vm: MainViewModel) {
                     if (focusInfo.status.isNotEmpty()) Text(focusInfo.status, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("Sharpness (lower HFR = sharper)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Sparkline(focusInfo.history)
-                    LabeledSlider("Viewfinder boost", boost, 0f..5f, { "+%.1f EV".format(it) }, { vm.setBoost(it) })
+                    LabeledSlider("Viewfinder brightness", boost, -2f..3f, { "%+.1f EV".format(it) }, { vm.setBoost(it) })
                     lens?.let { l ->
                         Text("Calibration: " + when (l.focusCalibration) { 2 -> "calibrated"; 1 -> "approximate"; else -> "uncalibrated" } +
                             " · hyperfocal %.2f D".format(l.hyperfocalDiopters), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)

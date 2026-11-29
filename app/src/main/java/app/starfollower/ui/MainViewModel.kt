@@ -73,7 +73,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val sensors = DeviceSensors(app)
 
     val screen = MutableStateFlow<Screen>(Screen.Camera)
+    /** One entry per lens role (what the camera screen offers). */
     val lenses = MutableStateFlow<List<CameraLens>>(emptyList())
+    /** Every camera path found, including duplicates and hidden IDs (Sensor lab). */
+    val allLenses = MutableStateFlow<List<CameraLens>>(emptyList())
     val lens = MutableStateFlow<CameraLens?>(null)
     val profiles = MutableStateFlow(profileStore.load())
     val currentProfile = MutableStateFlow(profiles.value.firstOrNull { it.id == settings.profileId } ?: profiles.value.first())
@@ -104,7 +107,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         cameraStarted = true
         sensors.start()
         viewModelScope.launch(Dispatchers.Default) {
-            val list = runCatching { CameraInventory.scan(getApplication()) }.getOrDefault(emptyList())
+            val all = runCatching { CameraInventory.scan(getApplication()) }.getOrDefault(emptyList())
+            allLenses.value = all
+            val list = CameraInventory.primary(all)
             lenses.value = list
             val wanted = currentProfile.value.lens
             val saved = settings.lensTarget
@@ -116,7 +121,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!collecting) {
             collecting = true
             viewModelScope.launch(Dispatchers.Default) {
-                camera.preview.collect { f -> if (f != null && !focusInfo.value.autofocusRunning) measureFocus(f.focusCrop, f.focusCropSize) }
+                camera.preview.collect { f ->
+                    if (f == null) return@collect
+                    previewAutoExposure(f.meanLevel, f.exposureNs, f.iso)
+                    if (!focusInfo.value.autofocusRunning) measureFocus(f.focusCrop, f.focusCropSize)
+                }
             }
         }
     }
@@ -134,13 +143,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Viewfinder auto exposure ------------------------------------------------------------
+    // Sensor exposure/ISO track the scene so the preview never clips to white; software gain is
+    // only added once the sensor is at its preview limits (dark sky), and the user's brightness
+    // offset (previewBoost, in EV) shifts the target.
+    @Volatile private var pvExp = 50_000_000L
+    @Volatile private var pvIso = 400
+    @Volatile private var pvGain = 1f
+    @Volatile private var lastAeMs = 0L
+
     fun restartPreview() {
         val l = lens.value ?: return
-        val maxIso = l.isoRange?.upper ?: 3200
         camera.startPreview(PreviewSettings(
-            exposureNs = 200_000_000L, iso = minOf(maxIso, l.maxAnalogIso?.times(2) ?: maxIso),
-            focus = focus.value, boostStops = previewBoost.value, temporalFrames = 4, ois = false,
+            exposureNs = pvExp, iso = pvIso, focus = focus.value,
+            boostStops = (Math.log(pvGain.toDouble()) / Math.log(2.0)).toFloat(), temporalFrames = 4, ois = false,
         ))
+        @Suppress("UNUSED_VARIABLE") val unused = l
+    }
+
+    private fun previewAutoExposure(mean: Float, frameExpNs: Long, frameIso: Int) {
+        val l = lens.value ?: return
+        if (session.value?.phase.let { it != null && it !is app.starfollower.capture.Phase.Done && it !is app.starfollower.capture.Phase.Failed && it !is app.starfollower.capture.Phase.Idle }) return
+        if (focusInfo.value.autofocusRunning) return
+        val now = System.currentTimeMillis()
+        if (now - lastAeMs < 400 || frameExpNs <= 0 || frameIso <= 0 || mean.isNaN()) return
+        lastAeMs = now
+        val target = (0.16 * Math.pow(2.0, previewBoost.value.toDouble())).coerceIn(0.03, 0.6)
+        // Damped correction from what the sensor really used for the measured frame.
+        val shown = (mean * pvGain).coerceAtLeast(1e-4f)  // what the user sees (pre-gain mean × gain)
+        val ratio = Math.pow(target / shown, 0.7).coerceIn(1 / 16.0, 16.0)
+        val wanted = frameExpNs.toDouble() * frameIso * pvGain * ratio
+        val minExp = (l.exposureRangeNs?.lower ?: 100_000L).toDouble()
+        val fluidExp = 66_000_000.0
+        val maxExp = minOf(profile?.quirks?.previewMaxExposureNs ?: 250_000_000L, l.maxExposureNs).toDouble()
+        val isoMin = (l.isoRange?.lower ?: 50).toDouble(); val isoMax = (l.isoRange?.upper ?: 3200).toDouble()
+        // 1) exposure up to 1/15 s at base ISO, 2) ISO up to max, 3) exposure up to the preview
+        // limit, 4) software gain (up to 32×) for the rest.
+        var exp = (wanted / isoMin).coerceIn(minExp, fluidExp)
+        var iso = (wanted / exp).coerceIn(isoMin, isoMax)
+        if (iso >= isoMax) exp = (wanted / isoMax).coerceIn(minExp, maxExp)
+        iso = (wanted / exp).coerceIn(isoMin, isoMax)
+        val gain = (wanted / (exp * iso)).coerceIn(1.0, 32.0).toFloat()
+        val changed = kotlin.math.abs(exp / pvExp - 1) > 0.2 || kotlin.math.abs(iso / pvIso - 1) > 0.2
+        pvGain = gain
+        camera.setPreviewGain(gain)
+        if (changed) { pvExp = exp.toLong(); pvIso = iso.toInt(); restartPreview() }
     }
 
     fun selectProfile(p: CaptureProfile) {

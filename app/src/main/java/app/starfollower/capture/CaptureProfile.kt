@@ -51,8 +51,14 @@ data class CaptureProfile(
     val iso: Int = 0,
     /** Measure the sky on a first test frame and adjust ISO/exposure (ETTR for astro). */
     val autoCalibrate: Boolean = true,
-    /** 0 = until stopped (or [maxTotalMinutes]). */
+    /** 0 = until stopped (or [maxTotalMinutes]). Ignored when [integrationMinutes] > 0. */
     val frames: Int = 15,
+    /**
+     * Total integration (light-gathering) time to collect. When > 0 the number of frames is
+     * derived from the per-frame exposure actually used, so shorter frames (hardware caps,
+     * bright skies) mean more frames rather than less total exposure.
+     */
+    val integrationMinutes: Double = 0.0,
     val maxTotalMinutes: Double = 60.0,
     val intervalSec: Double = 0.0,
     val startDelaySec: Int = 3,
@@ -99,7 +105,7 @@ data class CaptureProfile(
         put("mode", mode.name); put("lens", lens.name)
         put("exposurePolicy", exposurePolicy.name); put("exposureSec", exposureSec); put("npfFactor", npfFactor)
         put("maxExposureSec", maxExposureSec); put("iso", iso); put("autoCalibrate", autoCalibrate)
-        put("frames", frames); put("maxTotalMinutes", maxTotalMinutes); put("intervalSec", intervalSec)
+        put("frames", frames); put("integrationMinutes", integrationMinutes); put("maxTotalMinutes", maxTotalMinutes); put("intervalSec", intervalSec)
         put("startDelaySec", startDelaySec); put("waitForSteady", waitForSteady)
         put("darkPolicy", darkPolicy.name); put("darkFrames", darkFrames)
         put("focus", focus.name); put("manualFocusDiopters", manualFocusDiopters.toDouble())
@@ -131,7 +137,7 @@ data class CaptureProfile(
                 exposureSec = o.optDouble("exposureSec", d.exposureSec), npfFactor = o.optDouble("npfFactor", d.npfFactor),
                 maxExposureSec = o.optDouble("maxExposureSec", d.maxExposureSec), iso = o.optInt("iso", d.iso),
                 autoCalibrate = o.optBoolean("autoCalibrate", d.autoCalibrate),
-                frames = o.optInt("frames", d.frames), maxTotalMinutes = o.optDouble("maxTotalMinutes", d.maxTotalMinutes),
+                frames = o.optInt("frames", d.frames), integrationMinutes = o.optDouble("integrationMinutes", d.integrationMinutes), maxTotalMinutes = o.optDouble("maxTotalMinutes", d.maxTotalMinutes),
                 intervalSec = o.optDouble("intervalSec", d.intervalSec), startDelaySec = o.optInt("startDelaySec", d.startDelaySec),
                 waitForSteady = o.optBoolean("waitForSteady", d.waitForSteady),
                 darkPolicy = en("darkPolicy", d.darkPolicy, DarkPolicy.entries.toTypedArray()), darkFrames = o.optInt("darkFrames", d.darkFrames),
@@ -160,8 +166,8 @@ data class CaptureProfile(
         val BUILT_IN: List<CaptureProfile> = listOf(
             CaptureProfile(
                 id = "astro", name = "Astro", builtIn = true,
-                description = "Night Sight–style astrophotography: up to 16 s frames for ~4 minutes, stars aligned, foreground kept sharp.",
-                exposurePolicy = ExposurePolicy.AUTO_NPF, npfFactor = 1.5, maxExposureSec = 16.0, frames = 15,
+                description = "Night Sight–style astrophotography: 4 minutes of total exposure in frames up to 16 s, stars aligned, foreground kept sharp.",
+                exposurePolicy = ExposurePolicy.AUTO_NPF, npfFactor = 1.5, maxExposureSec = 16.0, frames = 15, integrationMinutes = 4.0,
             ),
             CaptureProfile(
                 id = "kepler", name = "Kepler Deep Stack", builtIn = true,
@@ -174,13 +180,13 @@ data class CaptureProfile(
             CaptureProfile(
                 id = "milkyway", name = "Milky Way", builtIn = true,
                 description = "Ultra-wide for the galactic core with landscape: longer subs, colour boost, foreground lift.",
-                lens = LensRole.ULTRAWIDE, exposurePolicy = ExposurePolicy.AUTO_NPF, npfFactor = 1.2, frames = 20,
+                lens = LensRole.ULTRAWIDE, exposurePolicy = ExposurePolicy.AUTO_NPF, npfFactor = 1.2, frames = 20, integrationMinutes = 5.0,
                 saturation = 1.55f, targetBackground = 0.16f, foregroundBoostStops = 1f, gradientDegree = 2,
             ),
             CaptureProfile(
                 id = "city", name = "City Sky", builtIn = true,
                 description = "Light-polluted skies: shorter subs, more of them, strong gradient removal and a darker background.",
-                exposurePolicy = ExposurePolicy.FIXED, exposureSec = 4.0, frames = 40, gradientDegree = 3,
+                exposurePolicy = ExposurePolicy.FIXED, exposureSec = 4.0, frames = 40, integrationMinutes = 4.0, gradientDegree = 3,
                 targetBackground = 0.10f, denoiseLuma = 0.9f,
             ),
             CaptureProfile(

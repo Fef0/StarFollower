@@ -121,3 +121,66 @@ object FloatFile {
         }
     }
 }
+
+
+/**
+ * A RAW light frame calibrated on the fly (black level, master dark, hot-pixel repair), so no
+ * calibrated copy has to be stored. Reads two extra rows on each side of the band so hot pixels
+ * can be repaired from their same-colour neighbours.
+ */
+class CalibratedRawSource(
+    private val file: File,
+    private val meta: FrameMeta,
+    private val dark: FloatArray?,
+    /** Sorted pixel indices to repair. */
+    private val hot: IntArray?,
+) : FrameSource {
+    override val width = meta.width
+    override val height = meta.height
+
+    override fun readRows(y0: Int, y1: Int, out: FloatArray) {
+        val w = width
+        val b0 = maxOf(0, y0 - 2); val b1 = minOf(height, y1 + 2)
+        val rows = b1 - b0
+        val band = FloatArray(rows * w)
+        RandomAccessFile(file, "r").use { raf ->
+            val buf = ByteBuffer.allocate(rows * w * 2).order(ByteOrder.LITTLE_ENDIAN)
+            raf.channel.read(buf, b0.toLong() * w * 2)
+            buf.flip()
+            val sb = buf.asShortBuffer()
+            for (r in 0 until rows) {
+                val y = b0 + r
+                for (x in 0 until w) {
+                    val i = r * w + x
+                    val bl = meta.blackAt(x, y)
+                    var v = ((sb.get(i).toInt() and 0xFFFF) - bl) / (meta.whiteLevel - bl)
+                    if (dark != null) v -= dark[y * w + x]
+                    band[i] = v
+                }
+            }
+        }
+        if (hot != null && hot.isNotEmpty()) {
+            val lo = lowerBound(hot, y0 * w); val hi = lowerBound(hot, y1 * w)
+            if (hi > lo) {
+                // Local indices within the band; band rows start at b0 (even/odd parity kept when b0 is even).
+                val local = IntArray(hi - lo) { hot[lo + it] - b0 * w }
+                val cfa = if (b0 % 2 == 0) meta.cfa else shifted(meta.cfa)
+                Calibration.repairPixels(band, w, rows, cfa, local)
+            }
+        }
+        System.arraycopy(band, (y0 - b0) * w, out, 0, (y1 - y0) * w)
+    }
+
+    private fun lowerBound(a: IntArray, v: Int): Int {
+        var l = 0; var r = a.size
+        while (l < r) { val m = (l + r) ushr 1; if (a[m] < v) l = m + 1 else r = m }
+        return l
+    }
+
+    /** CFA pattern as seen from an odd starting row. */
+    private fun shifted(c: CfaPattern) = when (c) {
+        CfaPattern.RGGB -> CfaPattern.GBRG; CfaPattern.GBRG -> CfaPattern.RGGB
+        CfaPattern.GRBG -> CfaPattern.BGGR; CfaPattern.BGGR -> CfaPattern.GRBG
+        CfaPattern.MONO -> CfaPattern.MONO
+    }
+}

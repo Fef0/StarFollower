@@ -133,7 +133,16 @@ fun SessionDetailScreen(vm: MainViewModel, dir: java.io.File) {
     }
     fun change(p: DevelopParams) { params = p; version++ }
 
-    ScreenScaffold(info.title, { vm.screen.value = Screen.Sessions }, actions = { SmallButton("Log", { showLog = true }) }) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    ScreenScaffold(info.title, { vm.screen.value = Screen.Sessions }, actions = {
+        SmallButton("Log", { showLog = true })
+        SmallButton("Share", {
+            val text = java.io.File(info.dir, "session.json").readText()
+            ctx.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = "text/plain"; putExtra(android.content.Intent.EXTRA_SUBJECT, "StarFollower session ${info.dir.name}"); putExtra(android.content.Intent.EXTRA_TEXT, text)
+            }, "Share session report"))
+        })
+    }) {
         Box(Modifier.fillMaxWidth().heightIn(max = 380.dp), contentAlignment = Alignment.Center) {
             bmp?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxWidth(), contentScale = ContentScale.Fit,
                 colorFilter = if (LocalRedMode.current) ColorFilter.colorMatrix(RedFilterMatrix) else null) }

@@ -165,7 +165,7 @@ private fun AltitudeChart(plan: app.starfollower.astro.NightPlan) {
 
 @Composable
 fun SensorLabScreen(vm: MainViewModel) {
-    val lenses by vm.lenses.collectAsState()
+    val lenses by vm.allLenses.collectAsState()
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var selected by remember { mutableStateOf(0) }
@@ -212,7 +212,7 @@ private fun sensorJson(vm: MainViewModel): JSONObject = JSONObject().apply {
     put("device", android.os.Build.DEVICE); put("product", android.os.Build.PRODUCT); put("android", android.os.Build.VERSION.RELEASE)
     put("app", BuildConfig.VERSION_NAME)
     put("cameras", JSONArray().apply {
-        for (l in vm.lenses.value) put(JSONObject().apply {
+        for (l in vm.allLenses.value) put(JSONObject().apply {
             put("target", l.target.toString()); put("hidden", l.hidden); put("role", l.role.name)
             put("focalMm", l.focalMm); put("equivMm", l.equivFocalMm); put("fNumber", l.fNumber)
             put("rawSize", l.rawSize.toString()); put("pixelUm", l.rawPixelUm); put("cfa", l.cfa.name)
@@ -313,7 +313,8 @@ fun ProfileEditorScreen(vm: MainViewModel, initial: CaptureProfile) {
             LabeledSlider("Max per-frame exposure", p.maxExposureSec.toFloat(), 1f..120f, { "%.0f s".format(it) }, { p = p.copy(maxExposureSec = it.toDouble()) })
             LabeledSlider("ISO (0 = auto)", p.iso.toFloat(), 0f..6400f, { if (it < 50) "Auto" else "%.0f".format(it) }, { p = p.copy(iso = if (it < 50) 0 else (it / 50).toInt() * 50) })
             LabeledSwitch("Auto-calibrate on a test frame", p.autoCalibrate, { p = p.copy(autoCalibrate = it) }, "Exposes the sky background to the right")
-            LabeledSlider("Frames (0 = until stopped)", p.frames.toFloat(), 0f..300f, { if (it < 1) "∞" else "%.0f".format(it) }, { p = p.copy(frames = it.toInt()) })
+            LabeledSlider("Total exposure (0 = use frame count)", p.integrationMinutes.toFloat(), 0f..60f, { if (it < 0.5f) "off" else "%.1f min".format(it) }, { p = p.copy(integrationMinutes = if (it < 0.5f) 0.0 else it.toDouble()) })
+            if (p.integrationMinutes <= 0) LabeledSlider("Frames (0 = until stopped)", p.frames.toFloat(), 0f..300f, { if (it < 1) "∞" else "%.0f".format(it) }, { p = p.copy(frames = it.toInt()) })
             LabeledSlider("Max session", p.maxTotalMinutes.toFloat(), 1f..480f, { "%.0f min".format(it) }, { p = p.copy(maxTotalMinutes = it.toDouble()) })
             LabeledSlider("Interval between frames", p.intervalSec.toFloat(), 0f..60f, { "%.0f s".format(it) }, { p = p.copy(intervalSec = it.toDouble()) })
             LabeledSlider("Start delay", p.startDelaySec.toFloat(), 0f..15f, { "%.0f s".format(it) }, { p = p.copy(startDelaySec = it.toInt()) })

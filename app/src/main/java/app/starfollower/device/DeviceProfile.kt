@@ -1,7 +1,7 @@
 package app.starfollower.device
 
 enum class LensRole(val label: String) {
-    MAIN("Main"), ULTRAWIDE("Ultra-wide"), TELEPHOTO("Telephoto"), MONO("Monochrome"), FRONT("Front"), UNKNOWN("Other")
+    MAIN("Main"), ULTRAWIDE("Ultra-wide"), TELEPHOTO("Telephoto"), MONO("Mono/depth"), FRONT("Front"), UNKNOWN("Other")
 }
 
 /**

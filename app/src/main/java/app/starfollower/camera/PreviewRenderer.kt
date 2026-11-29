@@ -23,6 +23,8 @@ class PreviewRenderer {
     private var next = 0
     private var pixels: IntArray? = null
 
+    fun setGain(g: Float) { gain = g.coerceIn(1f, 64f) }
+
     fun configure(boostStops: Float, temporalFrames: Int) {
         gain = 2f.pow(boostStops)
         alpha = 1f / max(1, temporalFrames)

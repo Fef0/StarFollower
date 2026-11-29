@@ -180,11 +180,34 @@ object CameraInventory {
         if (l.facing == CameraMetadata.LENS_FACING_FRONT) return LensRole.FRONT
         if (l.cfa == CfaPattern.MONO && l.rawCapable) return LensRole.MONO
         val eq = l.equivFocalMm
+        // Tiny 2 MP mono/depth/macro helpers sit in the "main" focal range but are useless for astro.
+        val px = l.pixelArray?.let { it.width.toLong() * it.height } ?: Long.MAX_VALUE
+        if (px < 4_000_000L && eq in 19.0..40.0) return LensRole.MONO
         return when {
             eq < 19 -> LensRole.ULTRAWIDE
             eq < 40 -> LensRole.MAIN
             else -> LensRole.TELEPHOTO
         }
+    }
+
+    /**
+     * One camera per (facing, role): OEMs often expose the same module several times (a logical
+     * camera, its physical member, a hidden ID). Keeps the most direct, RAW-capable path; the
+     * rest stay visible in the Sensor lab.
+     */
+    fun primary(all: List<CameraLens>): List<CameraLens> =
+        all.groupBy { it.facing to it.role }.values.map { g -> g.maxBy { score(it) } }
+            .sortedWith(compareBy({ it.facing != CameraMetadata.LENS_FACING_BACK }, { roleOrder(it.role) }))
+
+    private fun score(l: CameraLens): Long {
+        var s = 0L
+        if (l.rawCapable) s += 1_000_000_000L
+        if (l.manualSensor) s += 100_000_000L
+        if (!l.hidden) s += 10_000_000L
+        if (!l.logicalMulti) s += 1_000_000L
+        if (l.target.physicalId == null) s += 100_000L
+        s += minOf(99_999L, (l.rawSize?.let { it.width.toLong() * it.height } ?: 0L) / 1000)
+        return s
     }
 
     /** The default astro camera: the RAW-capable main lens, else any RAW lens, else the first. */

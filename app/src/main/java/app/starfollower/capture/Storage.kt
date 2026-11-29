@@ -68,9 +68,10 @@ class AppSettings(context: Context) {
     var gridOverlay: Boolean
         get() = prefs.getBoolean("grid", false)
         set(v) = prefs.edit().putBoolean("grid", v).apply()
+    /** Viewfinder brightness offset in EV relative to the auto-exposed preview. */
     var previewBoost: Float
-        get() = prefs.getFloat("boost", 2.5f)
-        set(v) = prefs.edit().putFloat("boost", v).apply()
+        get() = prefs.getFloat("previewEv", 0f)
+        set(v) = prefs.edit().putFloat("previewEv", v).apply()
     var manualLat: Float
         get() = prefs.getFloat("lat", Float.NaN)
         set(v) = prefs.edit().putFloat("lat", v).apply()

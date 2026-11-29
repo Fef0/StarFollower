@@ -143,7 +143,7 @@ class SessionRunner(
         plan.notes.forEach { msg(it) }
         var expNs = plan.exposureNs
         var iso = plan.iso
-        val planned = plan.frames
+        var planned = plan.frames
         update { it.copy(plannedFrames = planned, exposureNs = expNs, iso = iso) }
 
         // 1. Wait for the tripod.
@@ -196,7 +196,8 @@ class SessionRunner(
                 expNs = e2; iso = i2
                 if (converged) break
             }
-            update { it.copy(exposureNs = expNs, iso = iso) }
+            planned = ExposurePlanner.framesFor(profile, expNs).let { if (profile.integrationMinutes > 0) it else planned }
+            update { it.copy(exposureNs = expNs, iso = iso, plannedFrames = planned) }
         }
 
         // 4. Light frames.
@@ -243,7 +244,14 @@ class SessionRunner(
             }
         }
 
-        update { it.copy(phase = Phase.Capturing, startedMs = System.currentTimeMillis()) }
+        // Never plan more frames than fit in storage (keeping 1 GB free). Each frame needs its
+        // RAW plus, while processing, an aligned copy of the same size.
+        lens.rawSize?.let { rs ->
+            val frameBytes = rs.width.toLong() * rs.height * 2 * 2
+            val fit = ((store.freeBytes() - 1_000_000_000L) / frameBytes).toInt().coerceAtLeast(1)
+            if (planned > fit) { msg("Storage allows $fit frames; plan reduced from $planned"); planned = fit }
+        }
+        update { it.copy(phase = Phase.Capturing, startedMs = System.currentTimeMillis(), plannedFrames = planned) }
         val maxMs = (profile.maxTotalMinutes * 60_000).toLong()
         val startMs = System.currentTimeMillis()
         var index = 0
@@ -251,7 +259,8 @@ class SessionRunner(
             while (!stopRequested) {
                 if (planned > 0 && index >= planned) break
                 if (System.currentTimeMillis() - startMs > maxMs) { msg("Maximum session time reached"); break }
-                if (store.freeBytes() < 600L * 1024 * 1024) { msg("Storage almost full — stopping"); break }
+                val rawBytes = (lens.rawSize?.let { it.width.toLong() * it.height * 2 } ?: 24_000_000L)
+                if (store.freeBytes() < 600L * 1024 * 1024 + rawBytes * (index + 2)) { msg("Storage almost full — stopping to leave room for processing"); break }
                 val th = thermal.read()
                 update { it.copy(batteryTempC = th.batteryTempC) }
                 if (th.shouldPause) {

@@ -45,13 +45,25 @@ object ExposurePlanner {
 
         // When the per-frame time had to shrink, keep total integration by adding frames.
         var frames = p.frames
-        if (frames > 0 && limited && p.exposurePolicy == ExposurePolicy.AUTO_NPF) {
+        if (p.integrationMinutes > 0) {
+            frames = framesFor(p, (exp * 1e9).toLong())
+            if (limited) notes.add("$frames frames to reach %.0f min of exposure.".format(p.integrationMinutes))
+        } else if (frames > 0 && limited && p.exposurePolicy == ExposurePolicy.AUTO_NPF) {
             val wanted = min(npf * p.npfFactor, p.maxExposureSec)
             frames = (frames * wanted / exp).roundToInt().coerceAtMost(500)
             notes.add("Frames raised to $frames to keep the planned integration time.")
         }
         notes.add("NPF limit %.1f s (f/%.1f, %.2f mm, %.2f µm, δ=%.0f°)".format(npf, lens.fNumber, lens.focalMm, lens.rawPixelUm, declinationDeg))
         return ExposurePlan((exp * 1e9).toLong(), iso, npf, hwMax, frames, limited, notes)
+    }
+
+    /** Upper bound for derived frame counts (12 MP RAW ≈ 24 MB each). */
+    const val MAX_FRAMES = 300
+
+    /** Frames needed to reach the profile's total integration time at [exposureNs] per frame. */
+    fun framesFor(p: CaptureProfile, exposureNs: Long): Int {
+        if (p.integrationMinutes <= 0) return p.frames
+        return kotlin.math.ceil(p.integrationMinutes * 60e9 / exposureNs.coerceAtLeast(1)).toInt().coerceIn(2, MAX_FRAMES)
     }
 
     /**

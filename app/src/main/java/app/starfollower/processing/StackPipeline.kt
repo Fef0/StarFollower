@@ -112,9 +112,8 @@ class StackPipeline(
             hot = hotPixelsFromLights(frames.take(2), w, h, cfa)
             note("Hot pixels (lights): ${hot.size}")
         }
+        calDark = masterDark; calHot = hot
         calibrateAll(frames, w, h, masterDark, hot)
-        @Suppress("UNUSED_VALUE")
-        masterDark = null
 
         // 3. Frame rejection on star count, FWHM and sky brightness (clouds, wind, headlights).
         val align = config.foreground != ForegroundMode.NO_ALIGN
@@ -190,11 +189,11 @@ class StackPipeline(
             val mx = ws.max(); FloatArray(live.size) { ws[it] / mx }
         } else null
         val stacker = Stacker(config.method, config.kappaLow, config.kappaHigh)
-        val sky = stacker.stack(live.map { EncodedFrameFile(it.alignedFile!!, w, h) }, weights) { progress("Stacking sky", it) }
+        val sky = stacker.stack(live.map { f -> f.alignedFile?.let { EncodedFrameFile(it, w, h) } ?: rawSource(f) }, weights) { progress("Stacking sky", it) }
         var skyCells: FloatArray? = null
         val master = sky
         if (seg != null) {
-            val ground = stacker.stack(live.map { EncodedFrameFile(it.calibratedFile!!, w, h) }, weights) { progress("Stacking foreground", it) }
+            val ground = stacker.stack(live.map { rawSource(it) }, weights) { progress("Stacking foreground", it) }
             skyCells = seg.skyWeightCells()
             seg.blendInto(skyCells, master, ground)
             val groundFrac = skyCells.count { it < 0.5f }.toFloat() / skyCells.size
@@ -202,7 +201,7 @@ class StackPipeline(
         }
         // Fill remaining NaN (edges outside every aligned frame) with the unaligned reference.
         if (master.any { it.isNaN() }) {
-            val refCal = EncodedFrameFile(ref.calibratedFile!!, w, h).readAll()
+            val refCal = calibratedFrame(ref, w, h)
             for (i in master.indices) if (master[i].isNaN()) master[i] = refCal[i]
         }
 
@@ -212,7 +211,7 @@ class StackPipeline(
             note("Lens shading flat applied (${shading.cols}×${shading.rows})")
         }
 
-        if (!config.keepWorkFiles) for (f in frames) { f.calibratedFile?.delete(); if (f.alignedFile != f.calibratedFile) f.alignedFile?.delete() }
+        if (!config.keepWorkFiles) for (f in frames) f.alignedFile?.delete()
         val totalExp = live.sumOf { it.meta.exposureNs } / 1e9
         progress("Stacked", 1f)
         return StackResult(img, skyCells, seg?.gw ?: 0, seg?.gh ?: 0, live.size, frames.size, ref.index, totalExp, log)
@@ -236,9 +235,6 @@ class StackPipeline(
             progress("Calibrating", k.toFloat() / frames.size)
             RawFile.read(f.rawFile, w * h, raw)
             Calibration.calibrate(raw, f.meta, cal, dark, 1f, hot)
-            val cf = File(workDir, "cal_%04d.e16".format(f.index))
-            EncodedFrameFile.write(cf, cal, w, h)
-            f.calibratedFile = cf
             Calibration.superpixelLuma(cal, w, h, luma)
             val bg = BackgroundMap.estimate(luma, lumaW, lumaH, cell = 64)
             f.background = bg.globalLevel
@@ -258,12 +254,30 @@ class StackPipeline(
         }
     }
 
+    // Calibration inputs kept for on-the-fly calibration (no calibrated copies on disk).
+    private var calDark: FloatArray? = null
+    private var calHot: IntArray? = null
+
+    private fun rawSource(f: FrameRecord) = CalibratedRawSource(f.rawFile, f.meta, calDark, calHot)
+
+    private fun calibratedFrame(f: FrameRecord, w: Int, h: Int, raw: ShortArray = ShortArray(w * h), out: FloatArray = FloatArray(w * h)): FloatArray {
+        RawFile.read(f.rawFile, w * h, raw)
+        Calibration.calibrate(raw, f.meta, out, calDark, 1f, calHot)
+        return out
+    }
+
     private fun warpAll(live: List<FrameRecord>, w: Int, h: Int, align: Boolean, seg: SkySegmenter?) {
+        if (!align) return
         val warped = FloatArray(w * h)
+        val raw = ShortArray(w * h)
+        val src = FloatArray(w * h)
+        val frameBytes = w.toLong() * h * 2
         for ((k, f) in live.withIndex()) {
             progress("Aligning", k.toFloat() / live.size)
-            if (!align) { f.alignedFile = f.calibratedFile; continue }
-            val src = EncodedFrameFile(f.calibratedFile!!, w, h).readAll()
+            if (workDir.usableSpace < frameBytes * 2) {
+                throw java.io.IOException("Storage full while aligning frame ${k + 1}/${live.size}: free some space and re-process")
+            }
+            calibratedFrame(f, w, h, raw, src)
             Warp.warpCfa(src, w, h, f.transform ?: Affine.IDENTITY, warped, config.kernel)
             val af = File(workDir, "aln_%04d.e16".format(f.index))
             EncodedFrameFile.write(af, warped, w, h)

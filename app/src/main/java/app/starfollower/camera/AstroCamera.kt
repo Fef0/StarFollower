@@ -218,6 +218,9 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
         }.onFailure { Log.e(TAG, "startPreview", it); _error.value = it.message }
     }
 
+    /** Software gain of the night-vision viewfinder (no request restart needed). */
+    fun setPreviewGain(gain: Float) = previewRenderer.setGain(gain)
+
     fun stopPreview() {
         runCatching { session?.stopRepeating() }
         previewing = false

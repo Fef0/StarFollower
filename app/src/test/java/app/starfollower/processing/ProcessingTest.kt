@@ -94,6 +94,24 @@ class ProcessingTest {
     }
 
     @Test
+    fun onTheFlyCalibrationMatchesFullFrame() {
+        val sky = SyntheticSky(200, 150)
+        val hot = intArrayOf(10 * 200 + 20, 11 * 200 + 33, 75 * 200 + 101, 149 * 200 + 7, 0 * 200 + 5)
+        val raw = sky.render(0.0, 0.0, 0.0, hotPixels = hot.toList())
+        val dir = Files.createTempDirectory("sfcal").toFile()
+        val f = File(dir, "r.raw16"); RawFile.write(f, raw)
+        val dark = FloatArray(200 * 150) { (it % 7) * 0.001f }
+        val full = FloatArray(200 * 150).also { Calibration.calibrate(raw, sky.meta, it, dark, 1f, hot.sortedArray()) }
+        val src = CalibratedRawSource(f, sky.meta, dark, hot.sortedArray())
+        for ((y0, y1) in listOf(0 to 150, 0 to 11, 11 to 76, 75 to 150, 9 to 12)) {
+            val out = FloatArray((y1 - y0) * 200)
+            src.readRows(y0, y1, out)
+            for (i in out.indices) assertEquals("band $y0-$y1 idx $i", full[y0 * 200 + i], out[i], 1e-6f)
+        }
+        dir.deleteRecursively()
+    }
+
+    @Test
     fun hotPixelsFoundFromLights() {
         val sky = SyntheticSky(400, 300)
         val hot = listOf(150 * 400 + 200, 40 * 400 + 33, 250 * 400 + 301)

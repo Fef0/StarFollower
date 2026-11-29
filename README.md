@@ -12,8 +12,8 @@ processing. While you shoot, you watch faint stars appear in a live stack ("Kepl
 | Area | What it does |
 |---|---|
 | Capture | Camera2 RAW_SENSOR, manual exposure/ISO/focus, OIS off on a tripod, frame duration matched, lens-shading map requested, RAW images matched to results by sensor timestamp |
-| Exposure | NPF rule (pixel pitch + aperture + declination) instead of the 500 rule. Hardware exposure caps are handled by taking more, shorter frames. Iterative ETTR calibration on a test frame |
-| Viewfinder | Night-vision preview: digital gain plus temporal averaging. Level, grid, sky-target overlay (Milky Way core, Moon, celestial pole) |
+| Exposure | NPF rule (pixel pitch + aperture + declination) instead of the 500 rule. Profiles target a **total exposure time** (Astro 4 min, Milky Way 5 min, City Sky 4 min): when frames get shorter (hardware caps, bright sky), more frames are taken. Iterative ETTR calibration on a test frame. Frame count is capped at 300 and by free storage |
+| Viewfinder | Auto-exposed night-vision preview: sensor exposure/ISO first, software gain (up to 32×) and temporal averaging only in the dark, with a brightness offset slider. Level, grid, sky-target overlay (Milky Way core, Moon, celestial pole) |
 | Focus | Star autofocus: sweeps diopters, minimises the half-flux radius (HFR) of stars. Live HFR readout and graph |
 | Tripod | Gyroscope steadiness detection with auto start, countdown, volume-key shutter, bumped-frame rejection |
 | Live stack | Quarter-resolution registration and averaging of each frame, auto-stretched while you shoot |
@@ -28,7 +28,8 @@ processing. While you shoot, you watch faint stars appear in a live stack ("Kepl
 | Outputs | JPEG with EXIF, **stacked 16-bit DNG** (with camera colour matrices), 16-bit linear TIFF, optional per-frame DNGs; everything saved to `Pictures/StarFollower` |
 | Re-process | Each session keeps its stacked master; re-develop with new settings and export full resolution or DNG |
 | Planner | Twilight, Moon phase and rise/set, Milky Way core window, altitude chart, NPF limits per lens |
-| Sensor lab | Full Camera2 dump of every camera, including hidden IDs and physical sub-cameras; JSON export for adding phones |
+| Lenses | One entry per lens role; duplicate paths to the same module (logical, physical, hidden IDs) and 2 MP mono/depth helpers are filtered out |
+| Sensor lab | Full Camera2 dump of every camera, including hidden IDs and physical sub-cameras; JSON export for adding phones. Sessions can be shared as a report |
 | Comfort | Red night mode, auto-dim during capture, thermal pause, storage guard, vibration when done |
 
 ## OnePlus 9 Pro hardware (research)
@@ -97,6 +98,10 @@ Requires the Android SDK (compileSdk 37) and JDK 17+ (Android Studio's bundled J
 ./gradlew :app:testDebugUnitTest  # synthetic star-field tests for detection, registration, stacking, pipeline
 adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 ```
+
+If the project lives in a synced folder (OneDrive, Dropbox), add
+`starfollower.buildRoot=C:/path/outside/sync` to `~/.gradle/gradle.properties` so build outputs
+go there; synced folders lock files mid-build.
 
 ## Layout
 
