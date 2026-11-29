@@ -35,8 +35,11 @@ class FrameRecord(
 /** Camera2 lens shading gain map: rows × cols × 4 gains [R, Geven, Godd, B]. */
 class ShadingMap(val cols: Int, val rows: Int, val gains: FloatArray)
 
+enum class AlignMode { STARS, DISK_CENTROID }
+
 data class StackConfig(
     val method: StackMethod = StackMethod.AUTO,
+    val alignMode: AlignMode = AlignMode.STARS,
     val kappaLow: Float = 3f,
     val kappaHigh: Float = 2.5f,
     val foreground: ForegroundMode = ForegroundMode.AUTO_MERGE,
@@ -76,7 +79,12 @@ class StackPipeline(
     private val log = ArrayList<String>()
     private fun note(s: String) { log.add(s) }
 
-    fun run(frames: List<FrameRecord>, darks: List<Pair<File, FrameMeta>>, shading: ShadingMap?): StackResult {
+    /** The master dark built from [run]'s dark frames (to store in the dark library). */
+    var builtMasterDark: FloatArray? = null
+        private set
+
+    fun run(frames: List<FrameRecord>, darks: List<Pair<File, FrameMeta>>, shading: ShadingMap?,
+            masterDarkOverride: FloatArray? = null): StackResult {
         require(frames.isNotEmpty()) { "No frames" }
         workDir.mkdirs()
         val meta0 = frames[0].meta
@@ -84,11 +92,13 @@ class StackPipeline(
         val cfa = meta0.cfa
 
         // 1. Master dark and hot pixel map.
-        var masterDark: FloatArray? = null
-        if (darks.isNotEmpty()) {
+        var masterDark: FloatArray? = masterDarkOverride?.takeIf { it.size == w * h }
+        if (masterDark != null) note("Master dark from library")
+        if (masterDark == null && darks.isNotEmpty()) {
             progress("Building master dark", 0f)
             val method = if (darks.size >= 3) StackMethod.MEDIAN else StackMethod.MEAN
             masterDark = Stacker(method).stack(darks.map { RawDarkSource(it.first, it.second) }) { progress("Building master dark", it) }
+            builtMasterDark = masterDark
             note("Master dark from ${darks.size} frames")
         }
         var hot: IntArray? = null
@@ -120,8 +130,8 @@ class StackPipeline(
             for (f in frames) {
                 when {
                     f.motionFlag -> reject(f, "moved during exposure")
-                    align && f.stars.size < 0.4f * medCount -> reject(f, "few stars (${f.stars.size})")
-                    align && !medFwhm.isNaN() && !f.fwhm.isNaN() && f.fwhm > 1.6 * medFwhm -> reject(f, "blurred (FWHM %.1f)".format(f.fwhm))
+                    align && config.alignMode == AlignMode.STARS && f.stars.size < 0.4f * medCount -> reject(f, "few stars (${f.stars.size})")
+                    align && config.alignMode == AlignMode.STARS && !medFwhm.isNaN() && !f.fwhm.isNaN() && f.fwhm > 1.6 * medFwhm -> reject(f, "blurred (FWHM %.1f)".format(f.fwhm))
                     f.background > medBg + 8 * max(medNoise, 1e-5f) && f.background > 1.5f * medBg -> reject(f, "bright sky (light/cloud)")
                 }
             }
@@ -134,8 +144,9 @@ class StackPipeline(
         var live = frames.filter { !it.rejected }
         if (live.isEmpty()) { frames.forEach { it.rejected = false }; live = frames }
 
-        // 4. Reference = sharpest frame with many stars.
-        val ref = live.maxBy { f -> f.stars.size / max(1.0, if (f.fwhm.isNaN()) 10.0 else f.fwhm).let { it * it } }
+        // 4. Reference = sharpest frame with many stars (or the sharpest disk).
+        val ref = if (config.alignMode == AlignMode.DISK_CENTROID) live.minBy { if (it.fwhm.isNaN()) Double.MAX_VALUE else it.fwhm }
+        else live.maxBy { f -> f.stars.size / max(1.0, if (f.fwhm.isNaN()) 10.0 else f.fwhm).let { it * it } }
         note("Reference frame #${ref.index} (${ref.stars.size} stars, FWHM %.2f)".format(ref.fwhm))
 
         // 5. Register (ordered by distance in time from the reference, chaining priors).
@@ -148,6 +159,11 @@ class StackPipeline(
                 var i = refPos + dir
                 while (i in byIndex.indices) {
                     val f = byIndex[i]
+                    if (config.alignMode == AlignMode.DISK_CENTROID) {
+                        val a = ref.stars[0]; val b = f.stars[0]
+                        f.transform = Affine(1.0, 0.0, b.x - a.x, 0.0, 1.0, b.y - a.y); f.inliers = 1
+                        i += dir; continue
+                    }
                     val r = Registration.register(ref.stars, f.stars, w, h, prior = prior)
                     if (r == null) reject(f, "registration failed")
                     else { f.transform = r.transform; f.inliers = r.inliers; prior = r.transform }
@@ -222,6 +238,14 @@ class StackPipeline(
             val bg = BackgroundMap.estimate(luma, lumaW, lumaH, cell = 64)
             f.background = bg.globalLevel
             f.noise = bg.globalSigma
+            if (config.alignMode == AlignMode.DISK_CENTROID) {
+                // Moon / planet: one "star" at the disk centroid; FWHM slot holds 1/sharpness
+                // so that "smaller is better" holds for lucky-imaging selection.
+                val (cx, cy, sharp) = LuckyImaging.centroidAndSharpness(luma, lumaW, lumaH, bg.globalLevel)
+                f.stars = listOf(Star(cx * 2 + 0.5, cy * 2 + 0.5, 1.0, 1f, 1.0, 100f))
+                f.fwhm = if (sharp > 0) 1.0 / sharp else Double.NaN
+                continue
+            }
             // Star positions in full-resolution CFA coordinates.
             f.stars = StarDetector.detect(luma, lumaW, lumaH, StarDetector.Params(maxStars = 250), bg)
                 .map { it.copy(x = it.x * 2 + 0.5, y = it.y * 2 + 0.5, fwhm = it.fwhm * 2) }
