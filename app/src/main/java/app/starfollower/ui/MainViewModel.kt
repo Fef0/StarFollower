@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.starfollower.AppGraph
 import app.starfollower.astro.AltAz
 import app.starfollower.astro.Ephemeris
 import app.starfollower.camera.AstroCamera
@@ -60,17 +61,20 @@ sealed interface Screen {
     data object Settings : Screen
     data class ProfileEditor(val profile: CaptureProfile) : Screen
     data object Guide : Screen
+    data object DarkLibrary : Screen
+    data object ModeOrder : Screen
 }
 
 data class FocusInfo(val hfr: Double, val stars: Int, val history: List<Double>, val autofocusRunning: Boolean, val status: String = "")
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    val settings = AppSettings(app)
+    val graph = AppGraph.get(app)
+    val settings = graph.settings
     private val profileStore = ProfileStore(app)
     val sessionStore = SessionStore(app)
-    val profile = DeviceRegistry.current()
-    val camera = AstroCamera(app, profile?.quirks ?: DeviceRegistry.GENERIC_QUIRKS)
-    val sensors = DeviceSensors(app)
+    val profile = graph.deviceProfile
+    val camera = graph.camera
+    val sensors = graph.sensors
 
     val screen = MutableStateFlow<Screen>(Screen.Camera)
     /** One entry per lens role (what the camera screen offers). */
@@ -89,8 +93,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val plan = MutableStateFlow<ExposurePlan?>(null)
     val toast = MutableStateFlow<String?>(null)
     val hasPermission = MutableStateFlow(false)
+    val drizzleScale = MutableStateFlow(settings.drizzleScale)
+    val skyMap = MutableStateFlow(settings.skyMap)
+    val skyMapAzOffset = MutableStateFlow(settings.skyMapAzOffset)
+    val showGrid = MutableStateFlow(settings.gridOverlay)
+    /** Latest session's result, for the gallery button. */
+    val lastThumb = MutableStateFlow<Bitmap?>(null)
 
-    private val runner = MutableStateFlow<SessionRunner?>(null)
+    private val runner = graph.runner
+    val darkRunner = graph.darkRunner
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val session: StateFlow<SessionUi?> = runner.flatMapLatest { it?.ui ?: flowOf(null) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -98,7 +109,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var focusJob: Job? = null
     private var cameraStarted = false
 
+    fun cycleDrizzle() {
+        val next = when (drizzleScale.value) { 1f -> 1.5f; 1.5f -> 2f; else -> 1f }
+        drizzleScale.value = next; settings.drizzleScale = next
+        toast.value = if (next == 1f) "High resolution off" else "High resolution ×%.1f (drizzle) — an extra, sharper photo after stacking".format(next)
+    }
+
+    fun toggleSkyMap() { skyMap.value = !skyMap.value; settings.skyMap = skyMap.value }
+    fun toggleGrid() { showGrid.value = !showGrid.value; settings.gridOverlay = showGrid.value }
+    fun nudgeSkyMap(deg: Float) {
+        val v = ((skyMapAzOffset.value + deg + 540f) % 360f) - 180f
+        skyMapAzOffset.value = v; settings.skyMapAzOffset = v
+    }
+    fun resetSkyMapOffset() { skyMapAzOffset.value = 0f; settings.skyMapAzOffset = 0f }
+
+    fun refreshThumb() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val f = sessionStore.list().firstOrNull { it.previewFile.exists() }?.previewFile
+            lastThumb.value = f?.let { file ->
+                val o = android.graphics.BitmapFactory.Options().apply { inSampleSize = 8 }
+                android.graphics.BitmapFactory.decodeFile(file.absolutePath, o)
+            }
+        }
+    }
+
+    fun moveProfile(p: CaptureProfile, delta: Int) { profiles.value = profileStore.move(p.id, delta) }
+
+    // ---- Dark library capture --------------------------------------------------------------------
+
+    fun startDarkCapture(jobs: List<Pair<Long, Int>>, frames: Int) {
+        val l = lens.value ?: run { toast.value = "No camera"; return }
+        if (!l.rawCapable) { toast.value = "${l.displayName} has no RAW support"; return }
+        if (sessionActive()) { toast.value = "A capture is running"; return }
+        if (darkRunner.value?.state?.value?.finished == false) return
+        val r = app.starfollower.capture.DarkCaptureRunner(getApplication(), camera, l, jobs, frames, graph.scope)
+        darkRunner.value = r
+        r.start()
+        app.starfollower.capture.CaptureService.start(getApplication())
+    }
+
+    fun finishDarkCapture() { darkRunner.value?.cancel(); darkRunner.value = null; restartPreview() }
+
+    fun sessionActive() = runner.value?.ui?.value?.let { !it.ended } == true
+
     fun onPermissions(granted: Boolean) {
+        refreshThumb()
         hasPermission.value = granted
         if (granted && !cameraStarted) startCamera()
         refreshLocation()
@@ -114,7 +169,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             lenses.value = list
             val wanted = currentProfile.value.lens
             val saved = settings.lensTarget
-            val pick = list.firstOrNull { it.target.toString() == saved && it.role == wanted }
+            val pick = camera.lens?.takeIf { cur -> list.any { it.target == cur.target } }
+                ?: list.firstOrNull { it.target.toString() == saved && it.role == wanted }
                 ?: list.firstOrNull { it.role == wanted && it.rawCapable }
                 ?: CameraInventory.pickDefault(list)
             pick?.let { openLens(it) }
@@ -133,6 +189,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var collecting = false
 
     fun openLens(l: CameraLens) {
+        // A capture running in the background owns the camera: just reattach to it.
+        if (sessionActive() || darkRunner.value?.state?.value?.finished == false) {
+            lens.value = camera.lens ?: l
+            updatePlan()
+            return
+        }
         viewModelScope.launch(Dispatchers.Default) {
             runCatching {
                 camera.open(l)
@@ -290,17 +352,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun startSession() {
         val l = lens.value ?: run { toast.value = "No camera"; return }
         if (!l.rawCapable) { toast.value = "${l.displayName} has no RAW support; choose another lens"; return }
-        if (runner.value?.ui?.value?.phase.let { it != null && it !is app.starfollower.capture.Phase.Done && it !is app.starfollower.capture.Phase.Failed && it !is app.starfollower.capture.Phase.Idle }) return
-        val r = SessionRunner(getApplication(), camera, l, currentProfile.value, sensors, settings, viewModelScope,
+        if (sessionActive()) return
+        if (darkRunner.value?.state?.value?.finished == false) { toast.value = "Dark frames are being captured"; return }
+        val r = SessionRunner(getApplication(), camera, l, currentProfile.value, sensors, settings, graph.scope,
             currentDeclination(), focus.value, location.value)
         runner.value = r
         r.start()
+        // Foreground service: keeps shooting with the screen off / app in the background.
+        app.starfollower.capture.CaptureService.start(getApplication())
     }
 
     fun stopSession() = runner.value?.stopCapturing()
+    fun skipCooldown() = runner.value?.skipCooldown()
     fun cancelSession() { runner.value?.cancel(); runner.value = null; restartPreview() }
     fun answerDarks(capture: Boolean) = runner.value?.answerDarks(capture)
-    fun dismissSession() { runner.value = null; restartPreview() }
+    fun dismissSession() { runner.value = null; restartPreview(); refreshThumb() }
 
     fun sessions(): List<SessionInfo> = sessionStore.list()
 
@@ -351,10 +417,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val lm = ctx.getSystemService(LocationManager::class.java)
             val loc = lm.getProviders(true).mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }.maxByOrNull { it.time }
             if (loc != null) { location.value = loc.latitude to loc.longitude; return }
+            // No cached fix (fresh boot, GPS unused for a while): listen until the first one arrives.
+            if (locationListener == null) {
+                val listener = object : android.location.LocationListener {
+                    override fun onLocationChanged(l: android.location.Location) {
+                        location.value = l.latitude to l.longitude
+                        runCatching { lm.removeUpdates(this) }
+                        locationListener = null
+                        updatePlan()
+                    }
+                    @Deprecated("Deprecated in Java") override fun onStatusChanged(p: String?, s: Int, e: android.os.Bundle?) {}
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                }
+                locationListener = listener
+                for (p in listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)) {
+                    if (runCatching { lm.isProviderEnabled(p) }.getOrDefault(false)) runCatching {
+                        lm.requestLocationUpdates(p, 2000L, 0f, listener, android.os.Looper.getMainLooper())
+                    }
+                }
+                // Give up after 3 minutes (indoors, no signal); a manual location can be set in the Planner.
+                viewModelScope.launch { delay(180_000); locationListener?.let { runCatching { lm.removeUpdates(it) } }; locationListener = null }
+            }
         }
         val lat = settings.manualLat; val lon = settings.manualLon
         if (!lat.isNaN() && !lon.isNaN()) location.value = lat.toDouble() to lon.toDouble()
     }
+
+    private var locationListener: android.location.LocationListener? = null
 
     fun setManualLocation(lat: Double, lon: Double) {
         settings.manualLat = lat.toFloat(); settings.manualLon = lon.toFloat()
@@ -362,13 +452,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        sensors.stop()
-        camera.release()
+        // The camera and sensors belong to the process; leave them running for a capture.
+        if (!sessionActive() && darkRunner.value?.state?.value?.finished != false) { sensors.stop(); camera.close() }
     }
 
     fun onPause() {
-        // Keep running if a session is active (the screen must stay on anyway).
-        if (session.value == null) { camera.close(); cameraStarted = false; sensors.stop() }
+        // Keep everything running while capturing (the foreground service keeps the process alive).
+        val busy = sessionActive() || darkRunner.value?.state?.value?.finished == false
+        if (!busy) { camera.close(); cameraStarted = false; sensors.stop() }
     }
 
     fun onResume() {

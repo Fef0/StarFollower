@@ -148,14 +148,21 @@ class CalibratedRawSource(
             raf.channel.read(buf, b0.toLong() * w * 2)
             buf.flip()
             val sb = buf.asShortBuffer()
-            for (r in 0 until rows) {
-                val y = b0 + r
-                for (x in 0 until w) {
-                    val i = r * w + x
-                    val bl = meta.blackAt(x, y)
-                    var v = ((sb.get(i).toInt() and 0xFFFF) - bl) / (meta.whiteLevel - bl)
-                    if (dark != null) v -= dark[y * w + x]
-                    band[i] = v
+            // Per-CFA-site black level and scale.
+            val bl = FloatArray(4) { meta.blackLevel[it] }
+            val sc = FloatArray(4) { 1f / (meta.whiteLevel - bl[it]) }
+            val d = dark
+            run {
+                for (r in 0 until rows) {
+                    val y = b0 + r
+                    val t = (y and 1) shl 1
+                    val row = r * w; val drow = y * w
+                    for (x in 0 until w) {
+                        val k = t or (x and 1)
+                        var v = ((sb.get(row + x).toInt() and 0xFFFF) - bl[k]) * sc[k]
+                        if (d != null) v -= d[drow + x]
+                        band[row + x] = v
+                    }
                 }
             }
         }

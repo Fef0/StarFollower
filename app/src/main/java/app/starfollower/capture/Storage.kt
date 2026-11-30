@@ -16,8 +16,31 @@ import java.util.Locale
 /** Built-in + user profiles, persisted as JSON in app storage. */
 class ProfileStore(context: Context) {
     private val file = File(context.filesDir, "profiles.json")
+    private val orderFile = File(context.filesDir, "profile_order.json")
 
+    /** Profiles in the user's order (Settings → Camera modes); new ones go at the end. */
     fun load(): List<CaptureProfile> {
+        val all = loadUnordered()
+        val order = runCatching { JSONArray(orderFile.readText()).let { a -> (0 until a.length()).map { a.getString(it) } } }.getOrDefault(emptyList())
+        if (order.isEmpty()) return all
+        val pos = order.withIndex().associate { it.value to it.index }
+        return all.withIndex().sortedBy { (i, p) -> pos[p.id] ?: (order.size + i) }.map { it.value }
+    }
+
+    fun saveOrder(ids: List<String>) { orderFile.writeText(JSONArray(ids).toString()) }
+
+    /** Moves profile [id] by [delta] places. Returns the new list. */
+    fun move(id: String, delta: Int): List<CaptureProfile> {
+        val ids = load().map { it.id }.toMutableList()
+        val i = ids.indexOf(id)
+        if (i < 0) return load()
+        val j = (i + delta).coerceIn(0, ids.size - 1)
+        ids.removeAt(i); ids.add(j, id)
+        saveOrder(ids)
+        return load()
+    }
+
+    private fun loadUnordered(): List<CaptureProfile> {
         val custom = runCatching {
             if (!file.exists()) emptyList() else {
                 val arr = JSONArray(file.readText())
@@ -36,13 +59,13 @@ class ProfileStore(context: Context) {
     }
 
     fun upsert(p: CaptureProfile): List<CaptureProfile> {
-        val all = load().filter { !it.builtIn && it.id != p.id } + p.copy(builtIn = false)
+        val all = loadUnordered().filter { !it.builtIn && it.id != p.id } + p.copy(builtIn = false)
         saveCustom(all)
         return load()
     }
 
     fun delete(id: String): List<CaptureProfile> {
-        saveCustom(load().filter { !it.builtIn && it.id != id })
+        saveCustom(loadUnordered().filter { !it.builtIn && it.id != id })
         return load()
     }
 }
@@ -88,6 +111,31 @@ class AppSettings(context: Context) {
     var focusDiopters: Float
         get() = prefs.getFloat("focus", 0f)
         set(v) = prefs.edit().putFloat("focus", v).apply()
+    /** Drizzle scale for an extra high-resolution result (1 = off). */
+    var drizzleScale: Float
+        get() = prefs.getFloat("drizzle", 1f)
+        set(v) = prefs.edit().putFloat("drizzle", v).apply()
+    var cooldownBeforeStart: Boolean
+        get() = prefs.getBoolean("cooldown", true)
+        set(v) = prefs.edit().putBoolean("cooldown", v).apply()
+    /** Battery temperature to wait for before the first frame. */
+    var cooldownTargetC: Float
+        get() = prefs.getFloat("cooldownTarget", 34f)
+        set(v) = prefs.edit().putFloat("cooldownTarget", v).apply()
+    var cooldownMaxMinutes: Int
+        get() = prefs.getInt("cooldownMax", 10)
+        set(v) = prefs.edit().putInt("cooldownMax", v).apply()
+    /** Pause capturing above this battery temperature (0 = only on Android's thermal warnings). */
+    var maxCaptureTempC: Float
+        get() = prefs.getFloat("maxCaptureTemp", 42f)
+        set(v) = prefs.edit().putFloat("maxCaptureTemp", v).apply()
+    var skyMap: Boolean
+        get() = prefs.getBoolean("skymap", true)
+        set(v) = prefs.edit().putBoolean("skymap", v).apply()
+    /** Manual compass correction for the sky map, degrees (added to magnetic declination). */
+    var skyMapAzOffset: Float
+        get() = prefs.getFloat("skymapAz", 0f)
+        set(v) = prefs.edit().putFloat("skymapAz", v).apply()
     var vibrateOnDone: Boolean
         get() = prefs.getBoolean("vibrate", true)
         set(v) = prefs.edit().putBoolean("vibrate", v).apply()

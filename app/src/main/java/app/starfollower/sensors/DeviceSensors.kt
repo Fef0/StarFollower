@@ -46,7 +46,14 @@ class DeviceSensors(context: Context) : SensorEventListener {
     val stability: StateFlow<Stability> = _stability
     private val _pointing = MutableStateFlow<Pointing?>(null)
     val pointing: StateFlow<Pointing?> = _pointing
+    /** Device → world (east, magnetic north, up) rotation matrix, row-major 3×3. */
+    private val _rotation = MutableStateFlow<FloatArray?>(null)
+    val rotation: StateFlow<FloatArray?> = _rotation
+    /** Compass accuracy (SensorManager.SENSOR_STATUS_*), for the sky map. */
+    private val _compassAccuracy = MutableStateFlow(3)
+    val compassAccuracy: StateFlow<Int> = _compassAccuracy
 
+    private var smoothR: FloatArray? = null
     private val window = FloatArray(50)
     private var wi = 0
     private var wn = 0
@@ -58,7 +65,7 @@ class DeviceSensors(context: Context) : SensorEventListener {
 
     fun start() {
         gyro?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
-        rot?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        rot?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
     }
 
     fun stop() = sm.unregisterListener(this)
@@ -81,6 +88,10 @@ class DeviceSensors(context: Context) : SensorEventListener {
             Sensor.TYPE_ROTATION_VECTOR -> {
                 val r = FloatArray(9)
                 SensorManager.getRotationMatrixFromVector(r, e.values)
+                // Light smoothing for the sky map (sensor jitter); small steps keep it a rotation.
+                val prev = smoothR
+                if (prev == null) smoothR = r.copyOf() else for (i in 0 until 9) prev[i] += (r[i] - prev[i]) * 0.35f
+                _rotation.value = smoothR!!.copyOf()
                 // Rear camera looks along device −Z. World frame: X east, Y north, Z up.
                 val vx = -r[2]; val vy = -r[5]; val vz = -r[8]
                 val alt = Math.toDegrees(atan2(vz.toDouble(), sqrt((vx * vx + vy * vy).toDouble())))
@@ -93,7 +104,9 @@ class DeviceSensors(context: Context) : SensorEventListener {
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        if (sensor?.type == Sensor.TYPE_ROTATION_VECTOR) _compassAccuracy.value = accuracy
+    }
 }
 
 data class ThermalState(val status: Int, val batteryTempC: Float, val label: String) {

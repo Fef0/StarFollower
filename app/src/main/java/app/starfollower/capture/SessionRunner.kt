@@ -58,6 +58,8 @@ import kotlin.math.max
 
 sealed interface Phase {
     data object Idle : Phase
+    /** Waiting for the phone to cool before the first frame (warm sensor = more noise and hot pixels). */
+    data class CoolingDown(val tempC: Float, val targetC: Float, val waitedSec: Int, val maxSec: Int) : Phase
     data object WaitingSteady : Phase
     data class Countdown(val seconds: Int) : Phase
     data object Calibrating : Phase
@@ -89,6 +91,10 @@ data class SessionUi(
     val batteryTempC: Float = Float.NaN,
     val result: Bitmap? = null,
     val sessionDir: File? = null,
+    /** The run has finished (normally, by failure, or stopped before the first frame). */
+    val ended: Boolean = false,
+    /** A higher-resolution drizzled version was saved too. */
+    val drizzleNote: String? = null,
 )
 
 /**
@@ -118,9 +124,13 @@ class SessionRunner(
     private var job: Job? = null
 
     fun start(): Job = scope.launch(Dispatchers.Default) {
-        try { run() } catch (t: Throwable) {
+        try { run() } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (t: Throwable) {
             Log.e(TAG, "session failed", t)
-            update { it.copy(phase = Phase.Failed(t.message ?: t.javaClass.simpleName)) }
+            update { it.copy(phase = Phase.Failed(if (t is OutOfMemoryError) "Out of memory while processing" else t.message ?: t.javaClass.simpleName)) }
+        } finally {
+            update { it.copy(ended = true) }
         }
     }.also { job = it }
 
@@ -129,6 +139,10 @@ class SessionRunner(
 
     /** Abort everything (no processing). */
     fun cancel() { stopRequested = true; job?.cancel(); darkDecision?.cancel() }
+
+    @Volatile private var skipCooldown = false
+    /** Start shooting without waiting for the phone to cool further. */
+    fun skipCooldown() { skipCooldown = true }
 
     /** User covered the lens (true) or chose to skip darks (false). */
     fun answerDarks(capture: Boolean) { darkDecision?.complete(capture) }
@@ -145,6 +159,28 @@ class SessionRunner(
         var iso = plan.iso
         var planned = plan.frames
         update { it.copy(plannedFrames = planned, exposureNs = expNs, iso = iso) }
+
+        // 0. Cool down: a warm sensor means more thermal noise and hot pixels. The preview is
+        // stopped meanwhile (it keeps the sensor and ISP busy and warm).
+        if (settings.cooldownBeforeStart && profile.mode != ShootMode.MOON) {
+            val target = settings.cooldownTargetC
+            val maxSec = settings.cooldownMaxMinutes * 60
+            var t = thermal.read().batteryTempC
+            if (!t.isNaN() && t > target) {
+                camera.stopPreview()
+                msg("Phone at %.0f°C — cooling to %.0f°C before shooting".format(t, target))
+                val t0 = SystemClock.elapsedRealtime()
+                while (!stopRequested && !skipCooldown) {
+                    t = thermal.read().batteryTempC
+                    val waited = ((SystemClock.elapsedRealtime() - t0) / 1000).toInt()
+                    update { it.copy(phase = Phase.CoolingDown(t, target, waited, maxSec), batteryTempC = t) }
+                    if (t.isNaN() || t <= target || waited >= maxSec) break
+                    delay(2000)
+                }
+                msg("Starting at %.0f°C".format(t))
+            }
+        }
+        if (stopRequested) { update { it.copy(phase = Phase.Idle) }; return }
 
         // 1. Wait for the tripod.
         if (profile.waitForSteady) {
@@ -263,10 +299,19 @@ class SessionRunner(
                 if (store.freeBytes() < 600L * 1024 * 1024 + rawBytes * (index + 2)) { msg("Storage almost full — stopping to leave room for processing"); break }
                 val th = thermal.read()
                 update { it.copy(batteryTempC = th.batteryTempC) }
-                if (th.shouldPause) {
+                val cap = settings.maxCaptureTempC
+                val tooWarm = cap > 0f && !th.batteryTempC.isNaN() && th.batteryTempC > cap
+                if (th.shouldPause || tooWarm) {
                     update { it.copy(phase = Phase.ThermalPause) }
-                    msg("Phone is hot (${th.label}) — pausing to cool down")
-                    while (thermal.read().shouldPause && !stopRequested) delay(5000)
+                    msg(if (tooWarm) "Phone at %.0f°C (limit %.0f°C) — pausing to cool down".format(th.batteryTempC, cap)
+                        else "Phone is hot (${th.label}) — pausing to cool down")
+                    while (!stopRequested) {
+                        val now = thermal.read()
+                        update { it.copy(batteryTempC = now.batteryTempC) }
+                        val ok = !now.shouldPause && (cap <= 0f || now.batteryTempC.isNaN() || now.batteryTempC <= cap - 2f)
+                        if (ok) break
+                        delay(5000)
+                    }
                     update { it.copy(phase = Phase.Capturing) }
                 }
                 update { it.copy(frame = index, exposureStartedMs = System.currentTimeMillis()) }
@@ -300,11 +345,15 @@ class SessionRunner(
         val darks = ArrayList<Pair<File, FrameMeta>>()
         var libraryDark: FloatArray? = null
         val lensKey = lens.target.toString()
-        if (profile.darkPolicy == DarkPolicy.LIBRARY) {
-            darkLib.find(lensKey, expNs, iso, meta0.batteryTempC, meta0.width, meta0.height)?.let {
-                libraryDark = darkLib.load(it); msg("Using library dark (%.0f°C, %d frames)".format(it.tempC, it.frames))
-            }
+        // Use what the sensor really did (HALs may clamp exposure/ISO).
+        val match = if (profile.darkPolicy == DarkPolicy.NONE) null else
+            darkLib.best(lensKey, meta0.exposureNs, meta0.iso, meta0.batteryTempC, meta0.width, meta0.height)
+        fun useLibrary() {
+            val m = match ?: return
+            libraryDark = darkLib.load(m)
+            msg("Using ${m.description} (%s, ISO %d, %.0f°C, %d frames)".format(formatExp(m.entry.exposureNs), m.entry.iso, m.entry.tempC, m.entry.frames))
         }
+        if (profile.darkPolicy == DarkPolicy.LIBRARY || profile.darkPolicy == DarkPolicy.AUTO_HOT_PIXELS) useLibrary()
         val wantDarks = profile.darkFrames > 0 && (profile.darkPolicy == DarkPolicy.CAPTURE_AT_END ||
             (profile.darkPolicy == DarkPolicy.LIBRARY && libraryDark == null))
         if (wantDarks) {
@@ -322,7 +371,7 @@ class SessionRunner(
                     darks.add(f to cf.meta)
                 }
                 msg("${darks.size} dark frames captured")
-            }
+            } else useLibrary()
         }
         camera.stopPreview()
 
@@ -335,6 +384,7 @@ class SessionRunner(
         var skyCells: FloatArray? = null; var cw = 0; var ch = 0
         val log = ArrayList<String>()
         var used = frames.size
+        var drizzleInputs: List<app.starfollower.processing.DrizzleInput> = emptyList()
         var totalExp = frames.sumOf { it.meta.exposureNs } / 1e9
         if (profile.mode == ShootMode.TRAILS) {
             val dark = libraryDark ?: if (darks.isNotEmpty()) {
@@ -349,12 +399,13 @@ class SessionRunner(
                 method = profile.stackMethod, kappaLow = profile.kappaLow, kappaHigh = profile.kappaHigh,
                 alignMode = if (profile.mode == ShootMode.MOON) AlignMode.DISK_CENTROID else AlignMode.STARS,
                 foreground = profile.foreground, rejectBadFrames = profile.rejectBadFrames,
-                hotPixelRepair = profile.darkPolicy != DarkPolicy.NONE || darks.isNotEmpty(),
+                hotPixelRepair = profile.darkPolicy != DarkPolicy.NONE || darks.isNotEmpty() || libraryDark != null,
                 shadingStrength = profile.lensShadingStrength, keepBestFraction = profile.keepBestFraction,
                 keepWorkFiles = keepWork,
             )
             val pipe = StackPipeline(workDir, config, progress)
             val res = pipe.run(frames, darks, shading, libraryDark)
+            drizzleInputs = pipe.drizzleInputs
             pipe.builtMasterDark?.let { md ->
                 if (profile.darkPolicy == DarkPolicy.LIBRARY || profile.darkPolicy == DarkPolicy.CAPTURE_AT_END) {
                     runCatching { darkLib.store(lensKey, expNs, iso, meta0.batteryTempC, meta0.width, meta0.height, darks.size, md) }
@@ -387,11 +438,41 @@ class SessionRunner(
             skyCells?.let { FloatFile.write(File(dir, "sky_cells.f32"), it) }
         }
 
-        // 7. Develop.
-        val enhancer = if (profile.useMl) ModelRegistry.list(context).firstOrNull { it.kind == "denoise" }?.let { NeuralEnhancer.create(context, it) } else null
-        enhancer?.let { log.add("Neural enhancer: ${it.spec.name} on ${it.accelerator}") }
+        // 7. Develop + 8. export (in their own scope so the full-size buffers can be freed before drizzle).
         val dp = developParams(profile)
         val name = "StarFollower_${dir.name}"
+        val exif = MediaExport.ExifInfo(
+            exposureSec = totalExp, iso = iso, focalMm = lens.focalMm, fNumber = lens.fNumber,
+            description = "${profile.name}: $used × %.1f s, ISO %d, %s".format(expNs / 1e9, iso, lens.displayName),
+            lat = if (settings.addLocationToExif) location?.first else null, lon = if (settings.addLocationToExif) location?.second else null,
+        )
+        val (uri, bmp, globals) = developAndExport(dir, master, meta0, skyCells, cw, ch, dp, log, progress, rotation, name, exif, totalExp, iso)
+
+        // 9. Optional higher-resolution version (Bayer drizzle), while the RAW frames still exist.
+        var drizzleNote: String? = null
+        if (settings.drizzleScale > 1f && drizzleInputs.size >= 2 && globals != null) {
+            drizzleNote = runCatching {
+                drizzle(dir, drizzleInputs, master, shading, skyCells, cw, ch, globals, dp, progress, rotation, name, exif)
+            }.getOrElse { t -> Log.e(TAG, "drizzle", t); msg("High-resolution version failed: ${if (t is OutOfMemoryError) "out of memory" else t.message}"); null }
+            drizzleNote?.let { log.add(it) }
+        }
+        withContext(Dispatchers.IO) { if (!profile.keepRawsForReprocess) File(dir, "frames").deleteRecursively() }
+
+        writeSessionJson(dir, frames, meta0, mapOf(
+            "usedFrames" to used, "totalExposureSec" to totalExp, "cellsW" to cw, "cellsH" to ch,
+            "uri" to (uri?.toString() ?: ""), "rotation" to rotation,
+        ), log + _ui.value.messages)
+        if (settings.vibrateOnDone) vibrate()
+        update { it.copy(phase = Phase.Done(dir, uri), result = bmp, drizzleNote = drizzleNote) }
+    }
+
+    private suspend fun developAndExport(
+        dir: File, master: CfaImage, meta0: FrameMeta, skyCells: FloatArray?, cw: Int, ch: Int, dp: DevelopParams,
+        log: MutableList<String>, progress: (String, Float) -> Unit, rotation: Int, name: String, exif: MediaExport.ExifInfo,
+        totalExp: Double, iso: Int,
+    ): Triple<Uri?, Bitmap, app.starfollower.processing.DevelopGlobals?> {
+        val enhancer = if (profile.useMl) ModelRegistry.list(context).firstOrNull { it.kind == "denoise" }?.let { NeuralEnhancer.create(context, it) } else null
+        enhancer?.let { log.add("Neural enhancer: ${it.spec.name} on ${it.accelerator}") }
         val dev = Develop.run(master, lens.colorCalibration, meta0.neutral, skyCells, cw, ch, dp, enhancer, progress = progress,
             onLinear = if (!profile.saveTiff) null else { lin ->
                 // Written immediately in 16 bits, normalised, without keeping a copy in memory.
@@ -402,17 +483,10 @@ class SessionRunner(
             })
         enhancer?.close()
         log.addAll(dev.log)
-
-        // 8. Export.
         progress("Saving", 0.95f)
         val argb = Stretch.toArgb(dev.display)
         val (px, bw, bh) = rotateArgb(argb, dev.display.width, dev.display.height, rotation)
         val bmp = Bitmap.createBitmap(px, bw, bh, Bitmap.Config.ARGB_8888)
-        val exif = MediaExport.ExifInfo(
-            exposureSec = totalExp, iso = iso, focalMm = lens.focalMm, fNumber = lens.fNumber,
-            description = "${profile.name}: $used × %.1f s, ISO %d, %s".format(expNs / 1e9, iso, lens.displayName),
-            lat = if (settings.addLocationToExif) location?.first else null, lon = if (settings.addLocationToExif) location?.second else null,
-        )
         val uri = withContext(Dispatchers.IO) {
             val u = MediaExport.saveJpeg(context, bmp, name, exif, alsoCopyTo = File(dir, "result.jpg"))
             if (profile.saveStackedDng) {
@@ -421,16 +495,50 @@ class SessionRunner(
                         totalExp, iso, dngOrientation(rotation))
                 }
             }
-
-            if (!profile.keepRawsForReprocess) File(dir, "frames").deleteRecursively()
             u
         }
-        writeSessionJson(dir, frames, meta0, mapOf(
-            "usedFrames" to used, "totalExposureSec" to totalExp, "cellsW" to cw, "cellsH" to ch,
-            "uri" to (uri?.toString() ?: ""), "rotation" to rotation,
-        ), log + _ui.value.messages)
-        if (settings.vibrateOnDone) vibrate()
-        update { it.copy(phase = Phase.Done(dir, uri), result = bmp) }
+        return Triple(uri, bmp, dev.globals)
+    }
+
+    /**
+     * Bayer-drizzles the aligned frames onto a finer grid and develops it band by band with the
+     * normal development's measurements. Saves "<name>_drizzle.jpg". Returns a log line.
+     */
+    private suspend fun drizzle(
+        dir: File, inputs: List<app.starfollower.processing.DrizzleInput>, master: CfaImage, shading: ShadingMap?,
+        skyCells: FloatArray?, cw: Int, ch: Int, globals: app.starfollower.processing.DevelopGlobals, dp: DevelopParams,
+        progress: (String, Float) -> Unit, rotation: Int, name: String, exif: MediaExport.ExifInfo,
+    ): String? {
+        val w = master.width; val h = master.height
+        val scale = app.starfollower.processing.Drizzle.fitScale(w, h, settings.drizzleScale, 64_000_000L)
+        if (scale < 1.1f) return null
+        val ow = (w * scale).toInt(); val oh = (h * scale).toInt()
+        val needBytes = ow.toLong() * oh * 6 + 300L * 1024 * 1024
+        if (store.freeBytes() < needBytes) { msg("Not enough free storage for the high-resolution version"); return null }
+        val used = app.starfollower.processing.Drizzle.select(inputs, 80)
+        val pixfrac = app.starfollower.processing.Drizzle.pixfracFor(used.size)
+        val work = File(dir, "drizzle")
+        val dz = app.starfollower.processing.Drizzle(scale, pixfrac).run(used, master,
+            if (shading != null && profile.lensShadingStrength > 0f) shading else null, profile.lensShadingStrength,
+            skyCells, cw, ch, work) { progress("Drizzling ×%.1f".format(scale), it) }
+        try {
+            val rotated = rotation == 90 || rotation == 270
+            val out = Bitmap.createBitmap(if (rotated) oh else ow, if (rotated) ow else oh, Bitmap.Config.ARGB_8888)
+            // Measurements were made on the normal development (half size if halfResolution).
+            val modelScale = if (dp.halfResolution) scale * 2f else scale
+            app.starfollower.processing.DrizzleDevelop.run(dz, globals, dp, skyCells, cw, ch, modelScale = modelScale,
+                progress = { progress("Developing high resolution", it) }) { y0, rows, argb ->
+                val (px, rw, rh) = rotateArgb(argb, ow, rows, rotation)
+                val (x, y) = when (rotation) { 90 -> (oh - y0 - rows) to 0; 270 -> y0 to 0; 180 -> 0 to (oh - y0 - rows); else -> 0 to y0 }
+                out.setPixels(px, 0, rw, x, y, rw, rh)
+            }
+            progress("Saving high resolution", 0.98f)
+            withContext(Dispatchers.IO) { MediaExport.saveJpeg(context, out, "${name}_drizzle", exif, quality = 94) }
+            out.recycle()
+        } finally {
+            dz.delete(); work.deleteRecursively()
+        }
+        return "High resolution: ${ow}×${oh} (drizzle ×%.1f, pixfrac %.2f, ${used.size} frames)".format(scale, pixfrac)
     }
 
     private fun formatExp(ns: Long) = if (ns >= 1_000_000_000L) "%.1f s".format(ns / 1e9) else "1/%d s".format((1e9 / ns).toInt())

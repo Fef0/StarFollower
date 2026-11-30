@@ -7,7 +7,12 @@ package app.starfollower.processing
  */
 object Debayer {
 
-    fun mhc(cfa: CfaImage): RgbImage {
+    fun mhc(cfa: CfaImage): RgbImage = mhc(cfa, parallel = true)
+
+    /** Single-threaded version for small tiles processed inside parallel workers. */
+    fun mhcSerial(cfa: CfaImage): RgbImage = mhc(cfa, parallel = false)
+
+    private fun mhc(cfa: CfaImage, parallel: Boolean): RgbImage {
         val w = cfa.width
         val h = cfa.height
         val d = cfa.data
@@ -21,7 +26,7 @@ object Debayer {
             val yy = if (y < 0) -y else if (y >= h) 2 * h - 2 - y else y
             return d[yy * w + xx].nanToZero()
         }
-        Parallel.rows(h) { y0, y1 ->
+        val body = { y0: Int, y1: Int ->
             for (y in y0 until y1) for (x in 0 until w) {
                 val c = p(x, y)
                 val color = cfa.cfa.colorAt(x, y)
@@ -58,6 +63,7 @@ object Debayer {
                 out.r[i] = r; out.g[i] = g; out.b[i] = b
             }
         }
+        if (parallel) Parallel.rows(h) { y0, y1 -> body(y0, y1) } else body(0, h)
         return out
     }
 

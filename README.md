@@ -13,18 +13,22 @@ processing. While you shoot, you watch faint stars appear in a live stack ("Kepl
 |---|---|
 | Capture | Camera2 RAW_SENSOR, manual exposure/ISO/focus, OIS off on a tripod, frame duration matched, lens-shading map requested, RAW images matched to results by sensor timestamp |
 | Exposure | NPF rule (pixel pitch + aperture + declination) instead of the 500 rule. Profiles target a **total exposure time** (Astro 4 min, Milky Way 5 min, City Sky 4 min): when frames get shorter (hardware caps, bright sky), more frames are taken. Iterative ETTR calibration on a test frame. Frame count is capped at 300 and by free storage |
-| Viewfinder | Auto-exposed night-vision preview: sensor exposure/ISO first, software gain (up to 32×) and temporal averaging only in the dark, with a brightness offset slider. Level, grid, sky-target overlay (Milky Way core, Moon, celestial pole) |
+| Viewfinder | Laid out like a phone camera: tool bar, 3:4 viewfinder with lens zoom pills (0.6× / 1× / 3.3×), mode carousel, gallery thumbnail, shutter, focus. Auto-exposed night-vision preview (sensor exposure/ISO first, software gain up to 32× and temporal averaging only in the dark), brightness offset, level, grid |
+| Sky map | Stars to magnitude ~5, constellation figures and names, Milky Way outline, planets (JPL Keplerian elements), Moon, Milky Way core, horizon and compass points, drawn over the viewfinder from the orientation sensor, location and magnetic declination. Drag sideways to correct compass error, double-tap to reset |
+| Background | Captures and processing continue with the screen locked or the app in the background (camera foreground service + wake lock); the notification shows progress and has Stop / dark-frame actions |
+| Temperature | Optional cool-down before the first frame (preview off, waits until the battery is below a target, up to a time limit) and a pause above a maximum temperature during capture |
 | Focus | Star autofocus: sweeps diopters, minimises the half-flux radius (HFR) of stars. Live HFR readout and graph |
 | Tripod | Gyroscope steadiness detection with auto start, countdown, volume-key shutter, bumped-frame rejection |
 | Live stack | Quarter-resolution registration and averaging of each frame, auto-stretched while you shoot |
-| Calibration | Master darks (prompted at the end) plus a dark library keyed by exposure/ISO/temperature. Hot pixels detected from lights when there are no darks. Camera lens-shading map applied as a flat field |
+| Calibration | Dark library: capture master darks on demand (Settings → Dark library, single or a full 8-master set) or at the end of a session. Every mode uses the closest master automatically, scaled for exposure, ISO and temperature (dark current doubles every ~6 °C). Hot pixels detected from lights when there is no dark. Camera lens-shading map applied as a flat field |
 | Registration | Triangle-asterism matching (astroalign-style), RANSAC, then similarity → affine → quadratic refinement (handles ultra-wide distortion). Falls back to no alignment when there are too few stars |
 | Stacking | Band-wise exact robust stacking (mean, median, κ-σ, winsorized σ, max) with bounded memory, frame weighting, and bad-frame rejection (clouds, blur, car lights) |
+| High resolution | Optional Bayer drizzle ×1.5 / ×2: each RAW pixel is dropped onto a finer grid in its own colour, using the sub-pixel drift of the sky between frames; outliers rejected against the robust stack, sparse pixels filled from it; ground drizzled unaligned. Developed band by band with the normal result's measurements, so it fits in memory at 48 MP. Saved as an extra `_drizzle.jpg` |
 | Foreground | Data-driven sky/ground segmentation from aligned vs. unaligned temporal variance, then blending of the sky stack (aligned) with the ground stack (unaligned) |
 | Develop | Malvar–He–Cutler demosaic, camera forward-matrix colour, clipped-highlight handling, polynomial light-pollution removal, background neutralisation, noise-adaptive starlet denoise, colour-preserving STF/arcsinh stretch, star reduction, wavelet sharpening |
 | ML | Optional LiteRT models (NPU → GPU → CPU), tiled with feathered overlap: drop a `.tflite` + `.json` into the models folder |
 | Modes | Astro, Kepler Deep Stack, Milky Way, City Sky, Star Trails (comet fade, timelapse frames), Moon (lucky imaging), Meteor Watch (streak detection + composite), Night Landscape, Tracker |
-| Profiles | Every parameter editable; profiles copy/import as JSON, like GCam configs |
+| Profiles | Every parameter editable; profiles copy/import as JSON, like GCam configs; reorder the camera's modes in Settings → Camera modes |
 | Outputs | JPEG with EXIF, **stacked 16-bit DNG** (with camera colour matrices), 16-bit linear TIFF, optional per-frame DNGs; everything saved to `Pictures/StarFollower` |
 | Re-process | Each session keeps its stacked master; re-develop with new settings and export full resolution or DNG |
 | Planner | Twilight, Moon phase and rise/set, Milky Way core window, altitude chart, NPF limits per lens |
@@ -46,6 +50,10 @@ processing. While you shoot, you watch faint stars appear in a live stack ("Kepl
 - Full 48/50 MP RAW needs a root module, so the app uses the binned RAW, which also has better per-pixel SNR.
 - Camera2 exposure limits for third-party apps differ between vendors and are not documented for this phone. The app reads `SENSOR_INFO_EXPOSURE_TIME_RANGE` at runtime and adapts. Check *Sensor lab* on your phone to see the real values.
 
+## Credits
+
+Star catalogue, constellation figures and Milky Way outline: [d3-celestial](https://github.com/ofrohn/d3-celestial) © 2015 Olaf Frohn, BSD 3-Clause licence (`app/src/main/assets/sky.txt`, converted from its Hipparcos-based data).
+
 ## How the astro pipeline works
 
 1. **Light frames.** RAW frames are written to `Android/data/app.starfollower/files/sessions/<id>/frames`, while a quarter-resolution live stack updates the screen.
@@ -56,6 +64,7 @@ processing. While you shoot, you watch faint stars appear in a live stack ("Kepl
 6. **Stack.** Stacking works on bands of rows across all frames, which gives exact per-pixel statistics with memory bounded at around 100 MB.
 7. **Foreground.** The ground is stacked unaligned and blended in where it is temporally stable.
 8. **Flat field.** The lens-shading map is applied, then the result is developed.
+9. **Drizzle (optional).** The best ≤ 80 frames are drizzled onto a ×1.5 or ×2 grid in parallel bands, then developed in overlapping bands with the gradient model, background offsets and stretch measured on the normal result.
 
 The whole 12 MP pipeline is tested under a 512 MB JVM heap, the same as the phone's `largeHeap`:
 

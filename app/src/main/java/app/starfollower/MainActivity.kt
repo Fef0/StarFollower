@@ -48,7 +48,10 @@ class MainActivity : ComponentActivity() {
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         vm.onPermissions(res[Manifest.permission.CAMERA] == true || hasCamera())
+        if (android.os.Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
+
+    private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     private fun hasCamera() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
@@ -59,6 +62,11 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (hasCamera()) vm.onPermissions(true)
         else permissions.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
+        // Progress notification for captures in the background (Android 13+ asks for it).
+        if (android.os.Build.VERSION.SDK_INT >= 33 && hasCamera() &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
 
         setContent {
             val red by vm.redMode.collectAsState()
@@ -79,7 +87,7 @@ class MainActivity : ComponentActivity() {
                 BackHandler(enabled = screen != Screen.Camera) {
                     vm.screen.value = when (screen) {
                         is Screen.SessionDetail -> Screen.Sessions
-                        Screen.SensorLab, Screen.Guide -> Screen.Settings
+                        Screen.SensorLab, Screen.Guide, Screen.DarkLibrary, Screen.ModeOrder -> Screen.Settings
                         else -> Screen.Camera
                     }
                 }
@@ -100,6 +108,8 @@ class MainActivity : ComponentActivity() {
                         Screen.Settings -> SettingsScreen(vm)
                         is Screen.ProfileEditor -> ProfileEditorScreen(vm, s.profile)
                         Screen.Guide -> GuideScreen(vm)
+                        Screen.DarkLibrary -> app.starfollower.ui.DarkLibraryScreen(vm)
+                        Screen.ModeOrder -> app.starfollower.ui.ModeOrderScreen(vm)
                     }
                 }
             }

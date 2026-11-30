@@ -28,7 +28,21 @@ data class DevelopParams(
     val exposureStops: Float = 0f,
 )
 
-class DevelopResult(val display: RgbImage, val linear: RgbImage?, val skyWeight: FloatArray?, val log: List<String>)
+/**
+ * Whole-image measurements made while developing (colour, gradient model, background offsets,
+ * stretch). Re-applied unchanged to bands of a drizzled image so it looks like the normal result.
+ */
+class DevelopGlobals(
+    val colorMatrix: FloatArray,
+    val gradient: BackgroundExtraction.Model?,
+    val groundOffset: FloatArray?,
+    val neutralOffsets: FloatArray?,
+    val stretch: Stretch.Plan?,
+    val photoTop: Float,
+)
+
+class DevelopResult(val display: RgbImage, val linear: RgbImage?, val skyWeight: FloatArray?, val log: List<String>,
+                    val globals: DevelopGlobals? = null)
 
 /** Turns a stacked CFA master into the final picture. Re-runnable for the re-process editor. */
 object Develop {
@@ -65,57 +79,101 @@ object Develop {
         val clipped = java.util.BitSet(img.size)
         for (i in 0 until img.size) if (img.r[i] >= CLIP || img.g[i] >= CLIP || img.b[i] >= CLIP) clipped.set(i)
         val m = ColorPipeline.cameraToSrgb(cal, neutral)
-        ColorPipeline.apply(img, m)
-        var nClipped = 0
-        var i0 = clipped.nextSetBit(0)
-        while (i0 >= 0) {
-            val v = max(img.r[i0], max(img.g[i0], img.b[i0]))
-            img.r[i0] = v; img.g[i0] = v; img.b[i0] = v
-            nClipped++
-            i0 = clipped.nextSetBit(i0 + 1)
-        }
+        val nClipped = applyColor(img, m, clipped, p.exposureStops)
         if (nClipped > 0) log.add("$nClipped clipped pixels neutralised")
-        if (p.exposureStops != 0f) {
-            val g = Math.pow(2.0, p.exposureStops.toDouble()).toFloat()
-            for (c in img.channels()) for (i in c.indices) c[i] *= g
-        }
         log.add("Neutral %.3f/%.3f/%.3f".format(neutral[0], neutral[1], neutral[2]))
 
         val skyWeight = if (skyCells != null && cellsW > 0) upsampleCells(skyCells, cellsW, cellsH, img.width, img.height) else null
 
+        var model: BackgroundExtraction.Model? = null
+        var ground: FloatArray? = null
+        var offsets: FloatArray? = null
         if (!p.photographicTone) {
             if (p.gradientRemoval) {
                 progress("Removing light pollution", 0.2f)
-                val model = BackgroundExtraction.subtract(img, skyWeight, BackgroundExtraction.Params(degree = p.gradientDegree))
+                model = BackgroundExtraction.fit(img, skyWeight, BackgroundExtraction.Params(degree = p.gradientDegree))
+                if (model != null) {
+                    ground = BackgroundExtraction.groundOffsets(model)
+                    BackgroundExtraction.applyModel(img, model, ground, skyWeight)
+                }
                 log.add(if (model != null) "Gradient model degree ${p.gradientDegree} on ${model.samples} samples" else "Gradient removal skipped (not enough sky)")
             }
-            if (p.neutralizeBackground) BackgroundExtraction.neutralize(img, skyWeight)
+            if (p.neutralizeBackground) offsets = BackgroundExtraction.neutralize(img, skyWeight)
         }
         val linear = if (keepLinear) img.copy() else null
         onLinear?.invoke(img)
 
         progress("Denoising", 0.4f)
+        val work = denoiseAndSharpen(img, p, enhancer, log) { progress("Neural enhance", 0.4f + 0.2f * it) }
+
+        progress("Stretching", 0.7f)
+        var plan: Stretch.Plan? = null
+        var top = 1f
+        if (p.photographicTone) {
+            top = max(1e-6f, Stats.percentile(work.luminance(), 0.999))
+            photographic(work, top)
+        } else {
+            plan = Stretch.plan(work, p.stretch, skyWeight)
+            Stretch.apply(work, p.stretch, plan, skyWeight)
+        }
+        if (p.starReduction > 0f) reduceStars(work, p.starReduction)
+        progress("Done", 1f)
+        return DevelopResult(work, linear, skyWeight, log, DevelopGlobals(m, model, ground, offsets, plan, top))
+    }
+
+    /**
+     * Develops one band of a larger (e.g. drizzled) camera-RGB image with the measurements of a
+     * full-image [run]. The band starts at row [rowOffset] of an image [scale]× the size of the one
+     * the globals were measured on. Pixels at ≥ the clip level in every channel are treated as clipped.
+     */
+    fun runBand(img: RgbImage, skyWeight: FloatArray?, g: DevelopGlobals, p: DevelopParams, scale: Float, rowOffset: Int,
+                enhancer: RgbEnhancer? = null): RgbImage {
+        val clipped = java.util.BitSet(img.size)
+        for (i in 0 until img.size) if (img.r[i] >= CLIP && img.g[i] >= CLIP && img.b[i] >= CLIP) clipped.set(i)
+        applyColor(img, g.colorMatrix, clipped, p.exposureStops)
+        if (!p.photographicTone) {
+            if (g.gradient != null && g.groundOffset != null) BackgroundExtraction.applyModel(img, g.gradient, g.groundOffset, skyWeight, scale, rowOffset)
+            g.neutralOffsets?.let { BackgroundExtraction.subtractOffsets(img, it) }
+        }
+        val work = denoiseAndSharpen(img, p, enhancer, ArrayList()) {}
+        if (p.photographicTone || g.stretch == null) photographic(work, g.photoTop)
+        else Stretch.apply(work, p.stretch, g.stretch, skyWeight)
+        if (p.starReduction > 0f) reduceStars(work, p.starReduction)
+        return work
+    }
+
+    private fun applyColor(img: RgbImage, m: FloatArray, clipped: java.util.BitSet, exposureStops: Float): Int {
+        ColorPipeline.apply(img, m)
+        var n = 0
+        var i0 = clipped.nextSetBit(0)
+        while (i0 >= 0) {
+            val v = max(img.r[i0], max(img.g[i0], img.b[i0]))
+            img.r[i0] = v; img.g[i0] = v; img.b[i0] = v
+            n++
+            i0 = clipped.nextSetBit(i0 + 1)
+        }
+        if (exposureStops != 0f) {
+            val gain = Math.pow(2.0, exposureStops.toDouble()).toFloat()
+            for (c in img.channels()) for (i in c.indices) c[i] *= gain
+        }
+        return n
+    }
+
+    private fun denoiseAndSharpen(img: RgbImage, p: DevelopParams, enhancer: RgbEnhancer?, log: MutableList<String>, prog: (Float) -> Unit): RgbImage {
         var work = img
         if (p.useMlEnhancer && enhancer != null) {
-            work = runCatching { enhancer.enhance(work) { progress("Neural enhance", 0.4f + 0.2f * it) } }
+            work = runCatching { enhancer.enhance(work, prog) }
                 .onFailure { log.add("ML enhancer failed: ${it.message}") }.getOrDefault(work)
         } else {
             Denoise.apply(work, p.denoise)
         }
         if (p.sharpen > 0f) sharpen(work, p.sharpen)
+        return work
+    }
 
-        progress("Stretching", 0.7f)
-        if (p.photographicTone) {
-            // Plain photographic rendering: scale so the 99.9th percentile is white, sRGB gamma.
-            val lum = work.luminance()
-            val top = max(1e-6f, Stats.percentile(lum, 0.999))
-            for (c in work.channels()) for (i in c.indices) c[i] = Stretch.srgbGamma((c[i] / top).coerceIn(0f, 1f))
-        } else {
-            Stretch.apply(work, p.stretch, skyWeight)
-        }
-        if (p.starReduction > 0f) reduceStars(work, p.starReduction)
-        progress("Done", 1f)
-        return DevelopResult(work, linear, skyWeight, log)
+    /** Plain photographic rendering: [top] maps to white, sRGB gamma. */
+    private fun photographic(work: RgbImage, top: Float) {
+        for (c in work.channels()) for (i in c.indices) c[i] = Stretch.srgbGamma((c[i] / top).coerceIn(0f, 1f))
     }
 
     fun upsampleCells(cells: FloatArray, gw: Int, gh: Int, w: Int, h: Int): FloatArray {

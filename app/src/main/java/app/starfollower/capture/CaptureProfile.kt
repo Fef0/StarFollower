@@ -21,8 +21,8 @@ enum class ExposurePolicy(val label: String) {
 }
 
 enum class DarkPolicy(val label: String) {
-    /** Detect hot pixels from the light frames themselves (no extra time). */
-    AUTO_HOT_PIXELS("Auto hot-pixel removal"),
+    /** Dark library when a close match exists, otherwise hot pixels detected from the light frames. */
+    AUTO_HOT_PIXELS("Auto (dark library, else hot-pixel removal)"),
     /** Ask to cover the lens at the end and shoot darks. */
     CAPTURE_AT_END("Capture darks at the end"),
     /** Reuse a matching master dark from the library when available. */

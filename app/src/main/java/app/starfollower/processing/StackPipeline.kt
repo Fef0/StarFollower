@@ -83,6 +83,10 @@ class StackPipeline(
     var builtMasterDark: FloatArray? = null
         private set
 
+    /** The frames that went into the stack, as drizzle inputs (valid after [run], until the RAWs are deleted). */
+    var drizzleInputs: List<DrizzleInput> = emptyList()
+        private set
+
     fun run(frames: List<FrameRecord>, darks: List<Pair<File, FrameMeta>>, shading: ShadingMap?,
             masterDarkOverride: FloatArray? = null): StackResult {
         require(frames.isNotEmpty()) { "No frames" }
@@ -188,6 +192,9 @@ class StackPipeline(
             val ws = live.map { 1f / max(1e-10f, it.noise * it.noise) }
             val mx = ws.max(); FloatArray(live.size) { ws[it] / mx }
         } else null
+        drizzleInputs = live.mapIndexed { k, f ->
+            DrizzleInput(rawSource(f), if (align) f.transform else null, weights?.get(k) ?: 1f, f.noise)
+        }
         val stacker = Stacker(config.method, config.kappaLow, config.kappaHigh)
         val sky = stacker.stack(live.map { f -> f.alignedFile?.let { EncodedFrameFile(it, w, h) } ?: rawSource(f) }, weights) { progress("Stacking sky", it) }
         var skyCells: FloatArray? = null

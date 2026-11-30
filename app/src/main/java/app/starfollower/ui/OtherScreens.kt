@@ -231,48 +231,80 @@ fun SettingsScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     val red by vm.redMode.collectAsState()
     val full by vm.fullscreen.collectAsState()
+    val drizzle by vm.drizzleScale.collectAsState()
+    val skyMap by vm.skyMap.collectAsState()
     var dim by remember { mutableStateOf(vm.settings.dimDuringCapture) }
     var overlay by remember { mutableStateOf(vm.settings.showOverlay) }
     var gps by remember { mutableStateOf(vm.settings.addLocationToExif) }
     var vibrate by remember { mutableStateOf(vm.settings.vibrateOnDone) }
-    val darkLib = remember { DarkLibrary(ctx) }
-    var darks by remember { mutableStateOf(darkLib.list()) }
+    var cool by remember { mutableStateOf(vm.settings.cooldownBeforeStart) }
+    var coolTarget by remember { mutableStateOf(vm.settings.cooldownTargetC) }
+    var coolMax by remember { mutableStateOf(vm.settings.cooldownMaxMinutes.toFloat()) }
+    var maxTemp by remember { mutableStateOf(vm.settings.maxCaptureTempC) }
+    val darkCount = remember { DarkLibrary(ctx).list().size }
     val models = remember { ModelRegistry.list(ctx) }
     ScreenScaffold("Settings", { vm.screen.value = Screen.Camera }) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+            SectionTitle("Camera modes")
+            Text("Reorder the modes in the camera's carousel, edit them, or import one shared as JSON.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { vm.screen.value = Screen.ModeOrder }) { Text("Arrange modes") }
+                OutlinedButton(onClick = { vm.screen.value = Screen.ProfileEditor(vm.currentProfile.value) }) { Text("Edit current") }
+            }
+            ImportProfileButton(vm)
+
+            SectionTitle("Noise: dark library")
+            Text("Dark frames record the sensor's own noise (hot pixels, amp glow, thermal signal) so it can be subtracted. " +
+                "Build them once with the lens covered; every mode then uses the closest one automatically, scaled to its exposure, ISO and temperature.",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(onClick = { vm.screen.value = Screen.DarkLibrary }) { Text("Dark library ($darkCount)") }
+
+            SectionTitle("High resolution")
+            Text("Drizzle combines the tiny shifts between frames to sample the sky more finely than one frame can. " +
+                "An extra, sharper photo is saved after the normal one. Works best with 15+ frames; takes extra processing time.",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ChoiceRow(listOf(1f, 1.5f, 2f), drizzle, { if (it == 1f) "Off" else "×%.1f".format(it) }) {
+                vm.drizzleScale.value = it; vm.settings.drizzleScale = it
+            }
+
+            SectionTitle("Temperature")
+            LabeledSwitch("Cool down before shooting", cool, { cool = it; vm.settings.cooldownBeforeStart = it },
+                "Waits (with the preview off) until the phone is cool: less thermal noise and fewer hot pixels")
+            if (cool) {
+                LabeledSlider("Start below", coolTarget, 25f..40f, { "%.0f°C".format(it) }, { coolTarget = it; vm.settings.cooldownTargetC = it })
+                LabeledSlider("Wait at most", coolMax, 1f..30f, { "%.0f min".format(it) }, { coolMax = it; vm.settings.cooldownMaxMinutes = it.toInt() })
+            }
+            LabeledSlider("Pause capturing above", maxTemp, 0f..50f, { if (it < 30f) "only on Android thermal warnings" else "%.0f°C".format(it) },
+                { maxTemp = if (it < 30f) 0f else it; vm.settings.maxCaptureTempC = maxTemp })
+            Text("Battery temperature is used: Android does not expose the camera sensor's own temperature to apps.",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
             SectionTitle("Display")
-            LabeledSwitch("Red night mode", red, { vm.toggleRed() }, "Keeps your eyes dark-adapted")
             LabeledSwitch("Full screen", full, { vm.setFullscreen(it) }, "Hide status and navigation bars; swipe from an edge to show them")
+            LabeledSwitch("Sky map in the viewfinder", skyMap, { vm.toggleSkyMap() }, "Stars, constellations, planets and the horizon. Drag sideways to fix compass error, double-tap to reset")
+            LabeledSwitch("Sky targets (when the sky map is off)", overlay, { overlay = it; vm.settings.showOverlay = it }, "Milky Way core, Moon, pole")
+            LabeledSwitch("Red night mode", red, { vm.toggleRed() }, "Keeps your eyes dark-adapted")
             LabeledSwitch("Dim screen while capturing", dim, { dim = it; vm.settings.dimDuringCapture = it })
-            LabeledSwitch("Sky targets overlay", overlay, { overlay = it; vm.settings.showOverlay = it }, "Milky Way core, Moon, pole in the viewfinder")
             LabeledSwitch("Vibrate when done", vibrate, { vibrate = it; vm.settings.vibrateOnDone = it })
+            Text("Captures keep running with the screen locked or the app in the background; a notification shows progress and has a Stop button.",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
             SectionTitle("Location")
             LabeledSwitch("Write GPS to EXIF", gps, { gps = it; vm.settings.addLocationToExif = it })
-            SectionTitle("Profiles")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { vm.screen.value = Screen.ProfileEditor(vm.currentProfile.value) }) { Text("Edit current") }
-                ImportProfileButton(vm)
-            }
+
             SectionTitle("Neural models")
             Text("Place .tflite models (+ .json sidecar) in:\n${ModelRegistry.dir(ctx).absolutePath}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (models.isEmpty()) Text("No models installed — the classical wavelet denoiser is used.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (models.isEmpty()) Text("No models installed: the classical wavelet denoiser is used.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             models.forEach { Text("• ${it.name} (${it.kind}, tile ${it.tile}, ${it.domain})", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface) }
-            SectionTitle("Dark library")
-            if (darks.isEmpty()) Text("Empty. Darks captured with the Kepler or Tracker profiles are stored here and reused.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            darks.forEach { d ->
-                Row {
-                    Text("${d.lens} · ${d.exposureNs / 1_000_000_000.0}s · ISO ${d.iso} · %.0f°C · ${d.frames} frames".format(d.tempC),
-                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-                    SmallButton("Delete", { darkLib.delete(d); darks = darkLib.list() })
-                }
-            }
+
             SectionTitle("Tools")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { vm.screen.value = Screen.SensorLab }) { Text("Sensor lab") }
                 OutlinedButton(onClick = { vm.screen.value = Screen.Guide }) { Text("Guide") }
             }
             SectionTitle("About")
-            Text("StarFollower ${BuildConfig.VERSION_NAME} · device profile: ${vm.profile?.displayName ?: "generic"}\nSupported profiles: ${DeviceRegistry.all.joinToString { it.displayName }}",
+            Text("StarFollower ${BuildConfig.VERSION_NAME} · device profile: ${vm.profile?.displayName ?: "generic"}\nSupported profiles: ${DeviceRegistry.all.joinToString { it.displayName }}\n" +
+                "Star catalogue and constellation figures: d3-celestial © Olaf Frohn (BSD-3-Clause).",
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

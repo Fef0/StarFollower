@@ -1,18 +1,23 @@
 package app.starfollower.ui
 
 import android.graphics.Bitmap
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,9 +25,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -49,9 +55,11 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.starfollower.astro.Ephemeris
@@ -68,6 +76,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
+/**
+ * Camera screen laid out like a phone camera: tool bar on top, a 3:4 viewfinder with lens zoom
+ * pills, the mode carousel, and gallery / shutter / focus at the bottom.
+ */
 @Composable
 fun CameraScreen(vm: MainViewModel) {
     val preview by vm.camera.preview.collectAsState()
@@ -79,118 +91,155 @@ fun CameraScreen(vm: MainViewModel) {
     val session by vm.session.collectAsState()
     val stability by vm.sensors.stability.collectAsState()
     val pointing by vm.sensors.pointing.collectAsState()
+    val rotation by vm.sensors.rotation.collectAsState()
+    val compassAcc by vm.sensors.compassAccuracy.collectAsState()
     val location by vm.location.collectAsState()
     val focusInfo by vm.focusInfo.collectAsState()
     val focus by vm.focus.collectAsState()
     val boost by vm.previewBoost.collectAsState()
+    val drizzle by vm.drizzleScale.collectAsState()
+    val skyMap by vm.skyMap.collectAsState()
+    val azOffset by vm.skyMapAzOffset.collectAsState()
+    val showGrid by vm.showGrid.collectAsState()
+    val thumb by vm.lastThumb.collectAsState()
+    val darkRunner by vm.darkRunner.collectAsState()
     val red = LocalRedMode.current
     var showFocus by remember { mutableStateOf(false) }
     var dimmed by remember { mutableStateOf(false) }
-    var showGrid by remember { mutableStateOf(vm.settings.gridOverlay) }
 
     val phase = session?.phase
-    val active = phase != null && phase !is Phase.Done && phase !is Phase.Failed && phase !is Phase.Idle
+    val active = session?.let { !it.ended } == true && phase !is Phase.Done && phase !is Phase.Failed
     // Auto-dim the screen while capturing (saves battery, keeps the screen from lighting the scene).
     LaunchedEffect(phase is Phase.Capturing) {
         if (phase is Phase.Capturing && vm.settings.dimDuringCapture) { delay(8000); dimmed = true } else dimmed = false
     }
     LaunchedEffect(pointing?.altitudeDeg?.let { (it / 5).toInt() }, location) { vm.updatePlan() }
+    val accent = MaterialTheme.colorScheme.tertiary
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Column(Modifier.fillMaxSize()) {
-            // ---- Top bar -------------------------------------------------------------------
-            Row(Modifier.fillMaxWidth().statusBarsPadding().displayCutoutPadding().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                LazyRow(Modifier.weight(1f)) {
-                    items(lenses.size) { i ->
-                        val l = lenses[i]
-                        if (l.role == LensRole.FRONT || l.role == LensRole.MONO) return@items
-                        Chip("${l.role.label} %.0fmm".format(l.equivFocalMm) + if (!l.rawCapable) " (no RAW)" else "", l == lens, { if (!active) vm.openLens(l) }, Modifier.padding(end = 6.dp))
+            // ---- Top tool bar ----------------------------------------------------------------
+            Row(Modifier.fillMaxWidth().statusBarsPadding().displayCutoutPadding().padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                GlyphButton(Glyph.SETTINGS, "Settings", { vm.screen.value = Screen.Settings }, enabled = !active)
+                GlyphButton(Glyph.PLANNER, "Night planner", { vm.screen.value = Screen.Planner }, enabled = !active)
+                GlyphButton(Glyph.SKYMAP, "Sky map", { vm.toggleSkyMap() }, active = skyMap)
+                GlyphButton(Glyph.GRID, "Grid", { vm.toggleGrid() }, active = showGrid)
+                GlyphButton(Glyph.GRID, "High resolution (drizzle)", { vm.cycleDrizzle() }, active = drizzle > 1f, enabled = !active,
+                    badge = if (drizzle > 1f) "HR ${if (drizzle == 2f) "2" else "1.5"}×" else "HR")
+                GlyphButton(Glyph.MOON, "Red night mode", { vm.toggleRed() }, active = red)
+            }
+
+            // ---- Viewfinder -----------------------------------------------------------------
+            BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                val aspect = 3f / 4f
+                Box(Modifier.aspectRatio(aspect, matchHeightConstraintsFirst = maxWidth / maxHeight > aspect).clip(RoundedCornerShape(4.dp))) {
+                    val liveBmp = session?.live
+                    val resultBmp = (phase as? Phase.Done)?.let { session?.result }
+                    val bmp: Bitmap? = resultBmp ?: if (active && liveBmp != null) liveBmp else preview?.bitmap
+                    val hFov = lens?.vFovDeg ?: 60.0   // sensor's short side is horizontal in portrait
+                    val framing = !active && resultBmp == null
+                    if (bmp != null) {
+                        Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize()
+                            .pointerInput(skyMap, framing, hFov) {
+                                if (skyMap && framing) detectHorizontalDragGestures { _, dx ->
+                                    vm.nudgeSkyMap((-dx * hFov / size.width).toFloat())
+                                }
+                            }
+                            .pointerInput(skyMap, framing) { if (skyMap && framing) detectTapGestures(onDoubleTap = { vm.resetSkyMapOffset() }) },
+                            contentScale = if (resultBmp != null) ContentScale.Fit else ContentScale.Crop,
+                            colorFilter = if (red) ColorFilter.colorMatrix(RedFilterMatrix) else null)
+                    } else {
+                        Text(if (lens == null) "Looking for cameras…" else "Starting camera…", color = muted, modifier = Modifier.align(Alignment.Center))
                     }
-                }
-                SmallButton(if (red) "☾ Red" else "☾", { vm.toggleRed() })
-                SmallButton("☰", { vm.screen.value = Screen.Settings })
-            }
-            // Plan summary.
-            plan?.let { p ->
-                val frames = if (p.frames == 0) "∞" else p.frames.toString()
-                val total = if (p.frames == 0) "until stopped" else "≈ " + formatDuration(p.frames * p.exposureNs / 1e9) + " total"
-                Text(
-                    "${profile.name} · $frames × ${formatExposure(p.exposureNs)} · ISO ${p.iso} · $total · NPF %.1fs · max %.1fs".format(p.npfSec, p.hardwareMaxSec),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 12.dp),
-                )
-            }
-            // ---- Viewfinder / live stack --------------------------------------------------
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                val liveBmp = session?.live
-                val resultBmp = (phase as? Phase.Done)?.let { session?.result }
-                val bmp: Bitmap? = resultBmp ?: if (active && liveBmp != null) liveBmp else preview?.bitmap
-                if (bmp != null) {
-                    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        val aspect = bmp.width.toFloat() / bmp.height
-                        Box(Modifier.aspectRatio(aspect, matchHeightConstraintsFirst = maxWidth / maxHeight > aspect)) {
-                            Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit,
-                                colorFilter = if (red) ColorFilter.colorMatrix(RedFilterMatrix) else null)
-                            if (!active && resultBmp == null) {
-                                if (showGrid) GridOverlay()
-                                LevelOverlay(pointing)
-                                if (vm.settings.showOverlay) SkyTargetsOverlay(pointing, location, lens?.vFovDeg ?: 60.0, lens?.hFovDeg ?: 45.0)
+                    if (framing) {
+                        if (showGrid) GridOverlay()
+                        val loc = location
+                        if (skyMap && loc != null && rotation != null) {
+                            SkyMapOverlay(vm.graph.catalog, rotation, loc, hFov, azOffset, red)
+                        } else if (vm.settings.showOverlay) SkyTargetsOverlay(pointing, location, lens?.vFovDeg ?: 60.0, lens?.hFovDeg ?: 45.0)
+                        LevelOverlay(pointing)
+                    }
+                    // Status chips (top-left).
+                    Column(Modifier.align(Alignment.TopStart).padding(8.dp)) {
+                        if (framing) {
+                            InfoChip(if (stability.steady) "● Tripod" else "○ Handheld", if (stability.steady) accent else muted)
+                            if (!focusInfo.hfr.isNaN()) InfoChip("Focus %.1f px · %d★".format(focusInfo.hfr, focusInfo.stars), muted)
+                            if (skyMap && location == null) InfoChip("Sky map needs location (Planner)", muted)
+                            if (skyMap && location != null && compassAcc < 2) InfoChip("Compass imprecise: wave the phone in a figure 8", MaterialTheme.colorScheme.secondary)
+                            if (skyMap && location != null && abs(azOffset) > 0.05f) InfoChip("Sky map shifted %+.0f° · double-tap to reset".format(azOffset), muted)
+                        }
+                    }
+                    session?.let { s -> if (active) SessionHud(s, Modifier.align(Alignment.TopCenter)) }
+                    // Lens zoom pills (bottom of the viewfinder).
+                    if (!active && resultBmp == null) {
+                        val usable = lenses.filter { it.role != LensRole.FRONT && it.role != LensRole.MONO }
+                        val main = usable.firstOrNull { it.role == LensRole.MAIN } ?: usable.firstOrNull()
+                        if (usable.size > 1 && main != null) {
+                            Row(Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp).clip(RoundedCornerShape(24.dp))
+                                .background(Color.Black.copy(alpha = 0.35f)).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (l in usable.sortedBy { it.equivFocalMm }) {
+                                    val z = l.equivFocalMm / main.equivFocalMm
+                                    val label = if (abs(z - Math.round(z)) < 0.05) "%.0f×".format(z) else "%.1f×".format(z)
+                                    RoundTextButton(if (l == lens) label else label.removeSuffix("×").let { if (it.startsWith("0")) it.substring(1) else it },
+                                        l == lens, { vm.openLens(l) }, size = if (l == lens) 42.dp else 36.dp)
+                                }
                             }
                         }
                     }
-                } else {
-                    Text(if (lens == null) "Looking for cameras…" else "Starting camera…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                // Status overlays.
-                Column(Modifier.align(Alignment.TopStart).padding(8.dp)) {
-                    if (!active) {
-                        val st = if (stability.steady) "● Tripod steady" else "○ Handheld (%.2f°/s)".format(stability.motion)
-                        Text(st, color = if (stability.steady) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
-                        pointing?.let { Text("Alt %.0f° Az %.0f°".format(it.altitudeDeg, it.azimuthDeg), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp) }
-                        if (!focusInfo.hfr.isNaN()) Text("Focus HFR %.2f px · %d stars".format(focusInfo.hfr, focusInfo.stars), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                    if (phase is Phase.Processing) ProcessingOverlay(phase, Modifier.align(Alignment.Center))
+                    if (phase is Phase.Failed) Text("Failed: ${phase.message}", color = MaterialTheme.colorScheme.error, modifier = Modifier.align(Alignment.Center).padding(24.dp))
+                    if (phase is Phase.CoolingDown) CoolingNotice(phase, { vm.skipCooldown() }, Modifier.align(Alignment.Center))
+                    if (phase is Phase.WaitingSteady) BigNotice("Waiting for the phone to be still…\nPut it on a tripod or a steady surface.", Modifier.align(Alignment.Center))
+                    if (phase is Phase.Countdown) BigNotice("${phase.seconds}", Modifier.align(Alignment.Center), big = true)
+                    if (phase is Phase.Calibrating) BigNotice("Measuring the sky…", Modifier.align(Alignment.Center))
+                    if (phase is Phase.ThermalPause) BigNotice("Paused to cool down…\n%.0f°C".format(session?.batteryTempC ?: Float.NaN), Modifier.align(Alignment.Center))
+                    if (phase is Phase.CapturingDarks) BigNotice("Dark frame ${session!!.darkFrame + 1}/${session!!.plannedDarks}\nKeep the lens covered", Modifier.align(Alignment.Center))
+                    if (phase is Phase.Done) {
+                        Column(Modifier.align(Alignment.BottomCenter).padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            session?.drizzleNote?.let { InfoChip("✓ $it", accent) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Button(onClick = { vm.screen.value = Screen.SessionDetail(phase.sessionDir) }) { Text("Open & edit") }
+                                OutlinedButton(onClick = { vm.dismissSession() }) { Text("New shot") }
+                            }
+                        }
                     }
-                }
-                session?.let { s -> if (active) SessionHud(s, Modifier.align(Alignment.TopCenter)) }
-                if (phase is Phase.Processing) ProcessingOverlay(phase, Modifier.align(Alignment.Center))
-                if (phase is Phase.Failed) Text("Failed: ${phase.message}", color = MaterialTheme.colorScheme.error, modifier = Modifier.align(Alignment.Center).padding(24.dp))
-                if (phase is Phase.WaitingSteady) BigNotice("Waiting for the phone to be still…\nPut it on a tripod or a steady surface.", Modifier.align(Alignment.Center))
-                if (phase is Phase.Countdown) BigNotice("${phase.seconds}", Modifier.align(Alignment.Center), big = true)
-                if (phase is Phase.Calibrating) BigNotice("Measuring the sky…", Modifier.align(Alignment.Center))
-                if (phase is Phase.ThermalPause) BigNotice("Cooling down…", Modifier.align(Alignment.Center))
-                if (phase is Phase.CapturingDarks) BigNotice("Dark frame ${session!!.darkFrame + 1}/${session!!.plannedDarks}\nKeep the lens covered", Modifier.align(Alignment.Center))
-            }
-            // ---- Focus panel ----------------------------------------------------------------
-            AnimatedVisibility(showFocus && !active) {
-                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)).padding(12.dp)) {
-                    val d = (focus as? FocusSetting.Diopters)?.value ?: 0f
-                    val maxD = max(0.5f, min(2f, lens?.minFocusDiopters ?: 1f))
-                    LabeledSlider("Focus (diopters, 0 = ∞)", d, 0f..maxD, { "%.3f D".format(it) }, { vm.setFocus(FocusSetting.Diopters(it)) })
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { vm.setFocus(FocusSetting.Infinity) }) { Text("∞") }
-                        Button(onClick = { vm.runStarAutofocus() }, enabled = !focusInfo.autofocusRunning) { Text(if (focusInfo.autofocusRunning) "Focusing…" else "Star autofocus") }
-                        OutlinedButton(onClick = { vm.setFocus(FocusSetting.Auto) }) { Text("AF") }
-                    }
-                    if (focusInfo.status.isNotEmpty()) Text(focusInfo.status, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("Sharpness (lower HFR = sharper)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Sparkline(focusInfo.history)
-                    LabeledSlider("Viewfinder brightness", boost, -2f..3f, { "%+.1f EV".format(it) }, { vm.setBoost(it) })
-                    lens?.let { l ->
-                        Text("Calibration: " + when (l.focusCalibration) { 2 -> "calibrated"; 1 -> "approximate"; else -> "uncalibrated" } +
-                            " · hyperfocal %.2f D".format(l.hyperfocalDiopters), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    darkRunner?.let { dr -> DarkCaptureCard(dr, vm, Modifier.align(Alignment.Center)) }
+                    // Focus / brightness panel slides over the bottom of the viewfinder.
+                    if (showFocus && !active) Box(Modifier.align(Alignment.BottomCenter)) {
+                        FocusPanel(vm, focus, focusInfo, boost, lens?.minFocusDiopters ?: 1f, lens?.focusCalibration ?: 0, lens?.hyperfocalDiopters ?: 0f)
                     }
                 }
             }
-            // ---- Profiles + controls --------------------------------------------------------
-            LazyRow(Modifier.fillMaxWidth().padding(vertical = 6.dp, horizontal = 8.dp)) {
-                items(profiles.size) { i ->
-                    val p = profiles[i]
-                    Chip(p.name, p.id == profile.id, { if (!active) vm.selectProfile(p) }, Modifier.padding(end = 6.dp))
+
+            // ---- Plan summary --------------------------------------------------------------
+            plan?.let { p ->
+                val frames = if (p.frames == 0) "∞" else p.frames.toString()
+                val total = if (p.frames == 0) "until you stop" else "≈ " + formatDuration(p.frames * p.exposureNs / 1e9)
+                Row(Modifier.fillMaxWidth().clickable(enabled = !active) { vm.screen.value = Screen.ProfileEditor(profile) }.padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    Text("$total · $frames × ${formatExposure(p.exposureNs)} · ISO ${p.iso}", color = muted, fontSize = 12.sp)
+                    Spacer(Modifier.width(6.dp))
+                    GlyphIcon(Glyph.TUNE, muted, size = 16.dp)
                 }
             }
-            Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 10.dp, start = 16.dp, end = 16.dp),
+
+            // ---- Mode carousel ----------------------------------------------------------------
+            ModeCarousel(profiles.map { it.name }, profiles.indexOfFirst { it.id == profile.id }.coerceAtLeast(0), enabled = !active) { i ->
+                vm.selectProfile(profiles[i])
+            }
+
+            // ---- Bottom controls -------------------------------------------------------------
+            Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(top = 6.dp, bottom = 14.dp, start = 28.dp, end = 28.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    SmallButton("Gallery", { vm.screen.value = Screen.Sessions }, enabled = !active)
-                    SmallButton("Planner", { vm.screen.value = Screen.Planner }, enabled = !active)
+                // Gallery thumbnail.
+                Box(Modifier.size(52.dp).clip(CircleShape).border(2.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f), CircleShape)
+                    .background(Color(0xFF111522)).clickable(enabled = !active) { vm.screen.value = Screen.Sessions }, contentAlignment = Alignment.Center) {
+                    val t = thumb
+                    if (t != null) Image(t.asImageBitmap(), "Gallery", Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
+                        colorFilter = if (red) ColorFilter.colorMatrix(RedFilterMatrix) else null)
+                    else Text("Gallery", fontSize = 9.sp, color = muted)
                 }
                 val progress = session?.let { s ->
                     if (phase is Phase.Capturing || phase is Phase.CapturingDarks) {
@@ -201,39 +250,32 @@ fun CameraScreen(vm: MainViewModel) {
                 } ?: 0f
                 when {
                     phase is Phase.Done || phase is Phase.Failed -> ShutterButton(false, 0f, true, { vm.dismissSession() })
-                    active -> ShutterButton(true, progress, phase is Phase.Capturing || phase is Phase.WaitingSteady || phase is Phase.Countdown, { vm.stopSession() })
+                    active -> ShutterButton(true, progress, phase is Phase.Capturing || phase is Phase.WaitingSteady || phase is Phase.Countdown || phase is Phase.CoolingDown, { vm.stopSession() })
                     else -> ShutterButton(false, 0f, lens?.rawCapable == true, { vm.startSession() })
                 }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    SmallButton("Focus", { showFocus = !showFocus }, enabled = !active)
-                    SmallButton(if (active) "Cancel" else "Edit", {
-                        if (active) vm.cancelSession() else vm.screen.value = Screen.ProfileEditor(profile)
-                    })
+                if (active) {
+                    Box(Modifier.size(52.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.08f)).clickable { vm.cancelSession() }, contentAlignment = Alignment.Center) {
+                        GlyphIcon(Glyph.CLOSE, MaterialTheme.colorScheme.onSurface)
+                    }
+                } else {
+                    Box(Modifier.size(52.dp).clip(CircleShape).background(if (showFocus) accent.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
+                        .clickable { showFocus = !showFocus }, contentAlignment = Alignment.Center) {
+                        GlyphIcon(Glyph.FOCUS, if (showFocus) accent else MaterialTheme.colorScheme.onSurface)
+                    }
                 }
             }
-            if (phase is Phase.Done) {
-                Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.Center) {
-                    Button(onClick = { vm.screen.value = Screen.SessionDetail(phase.sessionDir) }) { Text("Open & edit") }
-                    Spacer(Modifier.width(12.dp))
-                    OutlinedButton(onClick = { vm.dismissSession() }) { Text("New shot") }
-                }
-            }
-        }
-        // Grid toggle (long-press area substitute): tap top-right corner of viewfinder.
-        Box(Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(36.dp).clip(CircleShape).clickable { showGrid = !showGrid; vm.settings.gridOverlay = showGrid }) {
-            Text("#", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.align(Alignment.Center))
         }
         if (dimmed) {
             Box(Modifier.fillMaxSize().background(Color.Black).clickable { dimmed = false }, contentAlignment = Alignment.Center) {
-                session?.let { s -> Text("Frame ${s.frame + 1}${if (s.plannedFrames > 0) "/${s.plannedFrames}" else ""} · ${formatDuration(s.integratedSec)}\nTap to wake",
-                    color = Color(0xFF400000), fontSize = 12.sp) }
+                session?.let { s -> Text("Frame ${s.frame + 1}${if (s.plannedFrames > 0) "/${s.plannedFrames}" else ""} · ${formatDuration(s.integratedSec)}\nTap to wake · you can also lock the phone",
+                    color = Color(0xFF400000), fontSize = 12.sp, textAlign = TextAlign.Center) }
             }
         }
         if (phase is Phase.DarkPrompt) {
             AlertDialog(
                 onDismissRequest = {},
                 title = { Text("Dark frames") },
-                text = { Text("Cover the lens completely (a lens cap, your palm, or face-down on a dark cloth) and tap Start. ${session?.plannedDarks} frames with the same settings will be taken to remove thermal noise and hot pixels.") },
+                text = { Text("Cover the lens completely (a lens cap, your palm, or face-down on a dark cloth) and tap Start. ${session?.plannedDarks} frames with the same settings will be taken to remove thermal noise and hot pixels. Skip uses the dark library if it has a close match.") },
                 confirmButton = { Button(onClick = { vm.answerDarks(true) }) { Text("Start") } },
                 dismissButton = { TextButton(onClick = { vm.answerDarks(false) }) { Text("Skip") } },
             )
@@ -242,9 +284,95 @@ fun CameraScreen(vm: MainViewModel) {
 }
 
 @Composable
+private fun InfoChip(text: String, color: Color) {
+    Text(text, color = color, fontSize = 11.sp, modifier = Modifier.padding(bottom = 4.dp).clip(RoundedCornerShape(10.dp))
+        .background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 8.dp, vertical = 3.dp))
+}
+
+/** Horizontally scrolling mode names; the selected one is centred and highlighted. */
+@Composable
+private fun ModeCarousel(names: List<String>, selected: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
+    val state = rememberLazyListState()
+    BoxWithConstraints(Modifier.fillMaxWidth().height(40.dp)) {
+        val side = maxWidth / 2 - 50.dp
+        LaunchedEffect(selected, names.size) {
+            // Centre the selected item once it has been laid out.
+            state.animateScrollToItem(selected)
+            val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == selected }
+            if (info != null) {
+                val center = (state.layoutInfo.viewportEndOffset - state.layoutInfo.viewportStartOffset) / 2
+                state.animateScrollBy((info.offset + info.size / 2 - center).toFloat())
+            }
+        }
+        LazyRow(state = state, contentPadding = PaddingValues(horizontal = side.coerceAtLeast(0.dp)), verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxSize()) {
+            itemsIndexed(names) { i, n ->
+                val sel = i == selected
+                Text(n.uppercase(), modifier = Modifier.clip(RoundedCornerShape(16.dp)).clickable(enabled = enabled) { onSelect(i) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = if (sel) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.75f else 0.4f),
+                    fontSize = 13.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium, letterSpacing = 1.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FocusPanel(vm: MainViewModel, focus: FocusSetting, focusInfo: FocusInfo, boost: Float, minFocus: Float, calibration: Int, hyperfocal: Float) {
+    Column(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.78f)).padding(12.dp)) {
+        val d = (focus as? FocusSetting.Diopters)?.value ?: 0f
+        val maxD = max(0.5f, min(2f, minFocus))
+        LabeledSlider("Focus (diopters, 0 = ∞)", d, 0f..maxD, { "%.3f D".format(it) }, { vm.setFocus(FocusSetting.Diopters(it)) })
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { vm.setFocus(FocusSetting.Infinity) }) { Text("∞") }
+            Button(onClick = { vm.runStarAutofocus() }, enabled = !focusInfo.autofocusRunning) { Text(if (focusInfo.autofocusRunning) "Focusing…" else "Star autofocus") }
+            OutlinedButton(onClick = { vm.setFocus(FocusSetting.Auto) }) { Text("AF") }
+        }
+        if (focusInfo.status.isNotEmpty()) Text(focusInfo.status, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("Sharpness (lower HFR = sharper)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Sparkline(focusInfo.history, height = 28.dp)
+        LabeledSlider("Viewfinder brightness", boost, -2f..3f, { "%+.1f EV".format(it) }, { vm.setBoost(it) })
+        Text("Focus calibration: " + when (calibration) { 2 -> "calibrated"; 1 -> "approximate"; else -> "uncalibrated" } +
+            " · hyperfocal %.2f D".format(hyperfocal), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun CoolingNotice(p: Phase.CoolingDown, onSkip: () -> Unit, modifier: Modifier) {
+    Column(modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.7f)).padding(20.dp).width(270.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Cooling down", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
+        Text(if (p.tempC.isNaN()) "" else "%.1f°C → %.0f°C".format(p.tempC, p.targetC), color = MaterialTheme.colorScheme.tertiary, fontSize = 22.sp)
+        Text("A cooler sensor gives cleaner frames. Lock the screen, take the phone out of its case and keep it in the open air. " +
+            "Waited ${p.waitedSec / 60}:%02d of ${p.maxSec / 60}:00.".format(p.waitedSec % 60),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onSkip) { Text("Start now") }
+    }
+}
+
+@Composable
+private fun DarkCaptureCard(r: app.starfollower.capture.DarkCaptureRunner, vm: MainViewModel, modifier: Modifier) {
+    val st by r.state.collectAsState()
+    Column(modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.8f)).padding(20.dp).width(280.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Dark library", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
+        Text(st.message, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, textAlign = TextAlign.Center)
+        if (!st.finished) {
+            Text("Keep the lens covered", color = MaterialTheme.colorScheme.tertiary, fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(progress = { st.progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = { vm.finishDarkCapture() }) { Text(if (st.finished) "Close" else "Cancel") }
+    }
+}
+
+@Composable
 private fun BigNotice(text: String, modifier: Modifier, big: Boolean = false) {
     Box(modifier.clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.6f)).padding(20.dp)) {
-        Text(text, color = MaterialTheme.colorScheme.onSurface, fontSize = if (big) 64.sp else 16.sp, fontWeight = if (big) FontWeight.Bold else FontWeight.Normal)
+        Text(text, color = MaterialTheme.colorScheme.onSurface, fontSize = if (big) 64.sp else 16.sp, fontWeight = if (big) FontWeight.Bold else FontWeight.Normal,
+            textAlign = TextAlign.Center)
     }
 }
 
@@ -254,6 +382,7 @@ private fun ProcessingOverlay(p: Phase.Processing, modifier: Modifier) {
         Text(p.stage, color = MaterialTheme.colorScheme.onSurface)
         Spacer(Modifier.height(8.dp))
         LinearProgressIndicator(progress = { p.fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+        Text("You can lock the phone; it keeps working.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
     }
 }
 
@@ -277,7 +406,7 @@ private fun SessionHud(s: SessionUi, modifier: Modifier) {
 
 @Composable
 private fun GridOverlay() {
-    val c = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
+    val c = Color.White.copy(alpha = 0.3f)
     Canvas(Modifier.fillMaxSize()) {
         for (i in 1..2) {
             drawLine(c, Offset(size.width * i / 3, 0f), Offset(size.width * i / 3, size.height))
@@ -291,7 +420,7 @@ private fun GridOverlay() {
 private fun LevelOverlay(p: Pointing?) {
     p ?: return
     val ok = abs(p.rollDeg) < 1.0
-    val c = if (ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f)
+    val c = if (ok) MaterialTheme.colorScheme.tertiary else Color.White.copy(alpha = 0.5f)
     Canvas(Modifier.fillMaxSize()) {
         rotate(-p.rollDeg.toFloat(), center) {
             drawLine(c, Offset(center.x - size.width * 0.18f, center.y), Offset(center.x - 24f, center.y), strokeWidth = 3f)
@@ -302,8 +431,8 @@ private fun LevelOverlay(p: Pointing?) {
 }
 
 /**
- * Where the Milky Way core, the Moon and the celestial pole are relative to the frame (from the
- * rotation-vector sensor and location; compass accuracy limits this to a few degrees).
+ * Fallback when the sky map is off: where the Milky Way core, the Moon and the celestial pole are
+ * relative to the frame (edge arrows when outside).
  */
 @Composable
 private fun SkyTargetsOverlay(p: Pointing?, loc: Pair<Double, Double>?, vFov: Double, hFov: Double) {
@@ -339,7 +468,6 @@ private fun SkyTargetsOverlay(p: Pointing?, loc: Pair<Double, Double>?, vFov: Do
                 drawCircle(color, 14f, Offset(sx, sy), style = Stroke(2.5f))
                 drawText(text, name, Offset(sx + 18f, sy - 8f), style.copy(color = color))
             } else {
-                // Edge arrow pointing towards the target.
                 val ang = kotlin.math.atan2((sy - center.y).toDouble(), (sx - center.x).toDouble())
                 val ex = (center.x + cos(ang) * size.width * 0.44).toFloat()
                 val ey = (center.y + sin(ang) * size.height * 0.44).toFloat()
@@ -347,7 +475,5 @@ private fun SkyTargetsOverlay(p: Pointing?, loc: Pair<Double, Double>?, vFov: Do
                 drawText(text, name, Offset(ex - 30f, ey + 10f), style.copy(color = color))
             }
         }
-
     }
 }
-

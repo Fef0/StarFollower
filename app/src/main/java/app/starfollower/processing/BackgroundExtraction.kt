@@ -46,20 +46,32 @@ object BackgroundExtraction {
      */
     fun subtract(img: RgbImage, skyWeight: FloatArray? = null, p: Params = Params()): Model? {
         val model = fit(img, skyWeight, p) ?: return null
+        applyModel(img, model, groundOffsets(model), skyWeight)
+        return model
+    }
+
+    /** Ground offset per channel: the median model value across the frame. */
+    fun groundOffsets(model: Model): FloatArray = FloatArray(3) { c ->
+        val vals = FloatArray(64); var n = 0
+        for (gy in 0 until 8) for (gx in 0 until 8) vals[n++] = model.eval(c, (gx + 0.5f) * model.w / 8, (gy + 0.5f) * model.h / 8)
+        Stats.medianInPlace(vals, n)
+    }
+
+    /**
+     * Subtracts [model] from [img]. [img] may be a band of a larger image at [scale]× the model's
+     * resolution whose first row is row [rowOffset] of that image.
+     */
+    fun applyModel(img: RgbImage, model: Model, groundOffset: FloatArray, skyWeight: FloatArray?, scale: Float = 1f, rowOffset: Int = 0) {
         val w = img.width; val h = img.height
         val chans = img.channels()
-        // Ground offset: median model value across the sky.
-        val groundOffset = FloatArray(3) { c ->
-            val vals = FloatArray(64); var n = 0
-            for (gy in 0 until 8) for (gx in 0 until 8) vals[n++] = model.eval(c, (gx + 0.5f) * w / 8, (gy + 0.5f) * h / 8)
-            Stats.medianInPlace(vals, n)
-        }
         // Evaluate on a coarse grid and interpolate (the model is smooth) to stay fast.
         val step = 16
         val gw = w / step + 2; val gh = h / step + 2
+        fun mx(x: Int) = ((x + 0.5f) / scale - 0.5f)
+        fun my(y: Int) = ((y + rowOffset + 0.5f) / scale - 0.5f)
         for (c in 0 until 3) {
             val grid = FloatArray(gw * gh)
-            for (gy in 0 until gh) for (gx in 0 until gw) grid[gy * gw + gx] = model.eval(c, (gx * step).toFloat(), (gy * step).toFloat())
+            for (gy in 0 until gh) for (gx in 0 until gw) grid[gy * gw + gx] = model.eval(c, mx(gx * step), my(gy * step))
             val ch = chans[c]
             Parallel.rows(h) { y0, y1 ->
                 for (y in y0 until y1) {
@@ -75,7 +87,6 @@ object BackgroundExtraction {
                 }
             }
         }
-        return model
     }
 
     fun fit(img: RgbImage, skyWeight: FloatArray?, p: Params): Model? {
@@ -147,12 +158,18 @@ object BackgroundExtraction {
     }
 
     /** Subtracts per-channel sky medians so the background is neutral and sits at ~0. */
-    fun neutralize(img: RgbImage, skyWeight: FloatArray? = null) {
+    fun neutralize(img: RgbImage, skyWeight: FloatArray? = null): FloatArray {
         val chans = img.channels()
         val meds = FloatArray(3) { c ->
             Stats.medianSigma(chans[c], mask = skyWeight?.let { sw -> { i: Int -> sw[i] > 0.5f } }).first
         }
-        for (c in 0 until 3) { val ch = chans[c]; val m = meds[c]; for (i in ch.indices) ch[i] -= m }
+        subtractOffsets(img, meds)
+        return meds
+    }
+
+    fun subtractOffsets(img: RgbImage, offsets: FloatArray) {
+        val chans = img.channels()
+        for (c in 0 until 3) { val ch = chans[c]; val m = offsets[c]; for (i in ch.indices) ch[i] -= m }
     }
 
     @Suppress("unused")

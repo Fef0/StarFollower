@@ -42,8 +42,18 @@ object Stretch {
         return (x * (y - 1f) / d).coerceIn(1e-5f, 0.99999f)
     }
 
-    /** Stretches [img] in place to display-referred [0,1]. [skyWeight] limits statistics to the sky. */
-    fun apply(img: RgbImage, p: Params, skyWeight: FloatArray? = null) {
+    /** Global stretch parameters measured on a whole image, re-usable on bands of a larger one. */
+    class Plan(val mode: StretchMode, val c0: Float, val range: Float, val mb: Float, val beta: Float, val gain: Float) {
+        private val norm = asinh(beta)
+        fun pre(x: Float): Float = when (mode) {
+            StretchMode.AUTO_STF -> mtf(mb, x)
+            StretchMode.ARCSINH -> mtf(mb, asinh(beta * x) / norm)
+            StretchMode.LINEAR -> x * gain
+        }
+    }
+
+    /** Measures black point, range and midtones on [img] ([skyWeight] limits statistics to the sky). */
+    fun plan(img: RgbImage, p: Params, skyWeight: FloatArray? = null): Plan {
         val lum = img.luminance()
         val (med, sig) = Stats.medianSigma(lum, mask = skyWeight?.let { sw -> { i: Int -> sw[i] > 0.5f } })
         val c0 = med - p.shadowClipSigma * max(sig, 1e-6f)
@@ -51,25 +61,24 @@ object Stretch {
         // Normalise so that the brightest 0.05 % map to ~1 before the transfer curve.
         val range = max(1e-6f, top - c0)
         val m0 = ((med - c0) / range).coerceIn(1e-6f, 0.5f)
-        val pre: (Float) -> Float
         val target = p.targetBackground
-        when (p.mode) {
-            StretchMode.AUTO_STF -> {
-                val mb = midtoneFor(m0, target)
-                pre = { x -> mtf(mb, x) }
-            }
+        return when (p.mode) {
+            StretchMode.AUTO_STF -> Plan(p.mode, c0, range, midtoneFor(m0, target), 1f, 1f)
             StretchMode.ARCSINH -> {
                 val beta = p.asinhBeta
-                val norm = asinh(beta)
-                val am0 = asinh(beta * m0) / norm
-                val mb = midtoneFor(am0.coerceIn(1e-6f, 0.9f), target)
-                pre = { x -> mtf(mb, asinh(beta * x) / norm) }
+                val am0 = asinh(beta * m0) / asinh(beta)
+                Plan(p.mode, c0, range, midtoneFor(am0.coerceIn(1e-6f, 0.9f), target), beta, 1f)
             }
-            StretchMode.LINEAR -> {
-                val gain = target / m0
-                pre = { x -> x * gain }
-            }
+            StretchMode.LINEAR -> Plan(p.mode, c0, range, 0.5f, 1f, target / m0)
         }
+    }
+
+    /** Stretches [img] in place to display-referred [0,1]. [skyWeight] limits statistics to the sky. */
+    fun apply(img: RgbImage, p: Params, skyWeight: FloatArray? = null) = apply(img, p, plan(img, p, skyWeight), skyWeight)
+
+    /** Applies a previously measured [plan] (for bands of a drizzled image). */
+    fun apply(img: RgbImage, p: Params, plan: Plan, skyWeight: FloatArray?) {
+        val c0 = plan.c0; val range = plan.range
         val sat = p.saturation
         val hp = p.highlightProtection
         val boost = Math.pow(2.0, p.foregroundBoostStops.toDouble()).toFloat()
@@ -81,7 +90,7 @@ object Stretch {
                 }
                 val l = 0.2126f * r + 0.7152f * g + 0.0722f * b
                 val x = ((l - c0) / range)
-                val ls = pre(x.coerceIn(0f, 1f))
+                val ls = plan.pre(x.coerceIn(0f, 1f))
                 // Colour ratios relative to the black point, bounded so background noise
                 // cannot explode into coloured speckles.
                 val lin = max(1e-7f, l - c0)
