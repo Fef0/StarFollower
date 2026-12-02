@@ -58,6 +58,8 @@ data class PreviewSettings(
     /** Number of preview frames averaged (temporal denoise). */
     val temporalFrames: Int = 4,
     val ois: Boolean = false,
+    /** Auto-exposure compensation in EV (only with auto exposure). */
+    val aeCompensationEv: Float = 0f,
 )
 
 data class ShotSettings(
@@ -204,7 +206,14 @@ class AstroCamera(context: Context, private val quirks: DeviceQuirks) {
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 b.set(CaptureRequest.SENSOR_FRAME_DURATION, exp)
             } else {
+                // Normal camera behaviour: the HAL's own auto exposure and white balance.
+                b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                 b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                if (settings.aeCompensationEv != 0f) l.aeCompensation?.let { (range, step) ->
+                    val idx = Math.round(settings.aeCompensationEv / step).coerceIn(range.lower, range.upper)
+                    b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
+                }
             }
             setOis(b, settings.ois, l)
             b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)

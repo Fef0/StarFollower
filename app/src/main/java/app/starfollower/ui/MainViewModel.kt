@@ -97,6 +97,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val skyMap = MutableStateFlow(settings.skyMap)
     val skyMapAzOffset = MutableStateFlow(settings.skyMapAzOffset)
     val showGrid = MutableStateFlow(settings.gridOverlay)
+    val nightViewfinder = MutableStateFlow(settings.nightViewfinder)
+    /** The focus panel needs to see stars, so it switches the viewfinder to night vision. */
+    private val focusPanelOpen = MutableStateFlow(false)
+    private val night get() = nightViewfinder.value || focusPanelOpen.value || focusInfo.value.autofocusRunning
+
+    fun setNightViewfinder(on: Boolean) { nightViewfinder.value = on; settings.nightViewfinder = on; restartPreview() }
+    fun setFocusPanel(open: Boolean) { if (focusPanelOpen.value != open) { focusPanelOpen.value = open; restartPreview() } }
     /** Latest session's result, for the gallery button. */
     val lastThumb = MutableStateFlow<Bitmap?>(null)
 
@@ -217,6 +224,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun restartPreview() {
         val l = lens.value ?: return
+        if (!night) {
+            // Like a normal camera: the HAL's own exposure, white balance and autofocus (unless a
+            // manual focus distance was chosen). The astro shot itself always uses manual settings.
+            camera.setPreviewGain(1f)
+            camera.startPreview(PreviewSettings(
+                exposureNs = null, iso = null,
+                focus = (focus.value as? FocusSetting.Diopters) ?: FocusSetting.Auto,
+                boostStops = 0f, temporalFrames = 1, ois = true, aeCompensationEv = previewBoost.value,
+            ))
+            return
+        }
         camera.startPreview(PreviewSettings(
             exposureNs = pvExp, iso = pvIso, focus = focus.value,
             boostStops = (Math.log(pvGain.toDouble()) / Math.log(2.0)).toFloat(), temporalFrames = 4, ois = false,
@@ -228,6 +246,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val l = lens.value ?: return
         if (session.value?.phase.let { it != null && it !is app.starfollower.capture.Phase.Done && it !is app.starfollower.capture.Phase.Failed && it !is app.starfollower.capture.Phase.Idle }) return
         if (focusInfo.value.autofocusRunning) return
+        if (!night) return
         val now = System.currentTimeMillis()
         if (now - lastAeMs < 400 || frameExpNs <= 0 || frameIso <= 0 || mean.isNaN()) return
         lastAeMs = now

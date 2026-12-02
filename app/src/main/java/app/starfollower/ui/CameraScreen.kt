@@ -7,6 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
+import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -207,6 +209,7 @@ fun CameraScreen(vm: MainViewModel) {
                     }
                     darkRunner?.let { dr -> DarkCaptureCard(dr, vm, Modifier.align(Alignment.Center)) }
                     // Focus / brightness panel slides over the bottom of the viewfinder.
+                    LaunchedEffect(showFocus && !active) { vm.setFocusPanel(showFocus && !active) }
                     if (showFocus && !active) Box(Modifier.align(Alignment.BottomCenter)) {
                         FocusPanel(vm, focus, focusInfo, boost, lens?.minFocusDiopters ?: 1f, lens?.focusCalibration ?: 0, lens?.hyperfocalDiopters ?: 0f)
                     }
@@ -289,22 +292,51 @@ private fun InfoChip(text: String, color: Color) {
         .background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 8.dp, vertical = 3.dp))
 }
 
-/** Horizontally scrolling mode names; the selected one is centred and highlighted. */
+/**
+ * Mode names in a strip that behaves like a phone camera's: the selected mode sits in the centre,
+ * tapping a mode slides it there, and swiping the strip selects whichever mode it stops on.
+ */
 @Composable
 private fun ModeCarousel(names: List<String>, selected: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
-    val state = rememberLazyListState()
-    BoxWithConstraints(Modifier.fillMaxWidth().height(40.dp)) {
-        val side = maxWidth / 2 - 50.dp
-        LaunchedEffect(selected, names.size) {
-            // Centre the selected item once it has been laid out.
-            state.animateScrollToItem(selected)
-            val info = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == selected }
-            if (info != null) {
-                val center = (state.layoutInfo.viewportEndOffset - state.layoutInfo.viewportStartOffset) / 2
-                state.animateScrollBy((info.offset + info.size / 2 - center).toFloat())
-            }
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = selected)
+    val fling = androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior(
+        state, androidx.compose.foundation.gestures.snapping.SnapPosition.Center)
+    fun centredIndex(): Int? {
+        val info = state.layoutInfo
+        val mid = (info.viewportStartOffset + info.viewportEndOffset) / 2
+        return info.visibleItemsInfo.minByOrNull { kotlin.math.abs(it.offset + it.size / 2 - mid) }?.index
+    }
+    suspend fun centre(index: Int, animate: Boolean) {
+        val info = state.layoutInfo
+        val item = info.visibleItemsInfo.firstOrNull { it.index == index }
+        if (item == null) { state.scrollToItem(index); return centre(index, animate) }
+        val mid = (info.viewportStartOffset + info.viewportEndOffset) / 2
+        val delta = (item.offset + item.size / 2 - mid).toFloat()
+        if (kotlin.math.abs(delta) < 1f) return
+        if (animate) state.animateScrollBy(delta) else state.scrollBy(delta)
+    }
+    var first by remember { mutableStateOf(true) }
+    LaunchedEffect(selected, names.size) {
+        if (selected !in names.indices) return@LaunchedEffect
+        // Wait for a layout pass so item sizes are known.
+        androidx.compose.runtime.snapshotFlow { state.layoutInfo.visibleItemsInfo.isNotEmpty() }.first { it }
+        centre(selected, animate = !first)
+        first = false
+    }
+    // A swipe that settles on another mode selects it.
+    val curSelected by androidx.compose.runtime.rememberUpdatedState(selected)
+    val curEnabled by androidx.compose.runtime.rememberUpdatedState(enabled)
+    val curOnSelect by androidx.compose.runtime.rememberUpdatedState(onSelect)
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { state.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) centredIndex()?.let { i -> if (i != curSelected && curEnabled) curOnSelect(i) }
         }
-        LazyRow(state = state, contentPadding = PaddingValues(horizontal = side.coerceAtLeast(0.dp)), verticalAlignment = Alignment.CenterVertically,
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().height(40.dp)) {
+        // Half the width on each side lets the first and last modes reach the centre too.
+        val side = maxWidth / 2
+        LazyRow(state = state, flingBehavior = fling, userScrollEnabled = enabled,
+            contentPadding = PaddingValues(horizontal = side), verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxSize()) {
             itemsIndexed(names) { i, n ->
                 val sel = i == selected
@@ -332,6 +364,8 @@ private fun FocusPanel(vm: MainViewModel, focus: FocusSetting, focusInfo: FocusI
         Text("Sharpness (lower HFR = sharper)", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Sparkline(focusInfo.history, height = 28.dp)
         LabeledSlider("Viewfinder brightness", boost, -2f..3f, { "%+.1f EV".format(it) }, { vm.setBoost(it) })
+        Text("Night-vision viewfinder while this panel is open, so stars are visible for focusing.", fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text("Focus calibration: " + when (calibration) { 2 -> "calibrated"; 1 -> "approximate"; else -> "uncalibrated" } +
             " · hyperfocal %.2f D".format(hyperfocal), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

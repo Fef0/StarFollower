@@ -46,6 +46,11 @@ class CameraLens(
     val maxFrameDurationNs: Long? = c(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)
     val isoRange: Range<Int>? = c(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
     val maxAnalogIso: Int? = c(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY)
+    /** Auto-exposure compensation range (index units) and step in EV, if supported. */
+    val aeCompensation: Pair<Range<Int>, Float>? = c(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { r ->
+        val step = c(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+        if (step > 0f && r.upper > r.lower) r to step else null
+    }
     val minFocusDiopters: Float = c(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
     val hyperfocalDiopters: Float = c(CameraCharacteristics.LENS_INFO_HYPERFOCAL_DISTANCE) ?: 0f
     val focusCalibration: Int = c(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION) ?: 0

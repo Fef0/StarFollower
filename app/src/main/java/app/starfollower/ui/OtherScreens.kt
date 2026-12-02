@@ -233,6 +233,7 @@ fun SettingsScreen(vm: MainViewModel) {
     val full by vm.fullscreen.collectAsState()
     val drizzle by vm.drizzleScale.collectAsState()
     val skyMap by vm.skyMap.collectAsState()
+    val nightVf by vm.nightViewfinder.collectAsState()
     var dim by remember { mutableStateOf(vm.settings.dimDuringCapture) }
     var overlay by remember { mutableStateOf(vm.settings.showOverlay) }
     var gps by remember { mutableStateOf(vm.settings.addLocationToExif) }
@@ -281,6 +282,8 @@ fun SettingsScreen(vm: MainViewModel) {
 
             SectionTitle("Display")
             LabeledSwitch("Full screen", full, { vm.setFullscreen(it) }, "Hide status and navigation bars; swipe from an edge to show them")
+            LabeledSwitch("Night-vision viewfinder", nightVf, { vm.setNightViewfinder(it) },
+                "Off: a normal camera viewfinder (auto exposure, colours, autofocus); night vision turns on only in the focus panel. On: always boosted to show stars for framing")
             LabeledSwitch("Sky map in the viewfinder", skyMap, { vm.toggleSkyMap() }, "Stars, constellations, planets and the horizon. Drag sideways to fix compass error, double-tap to reset")
             LabeledSwitch("Sky targets (when the sky map is off)", overlay, { overlay = it; vm.settings.showOverlay = it }, "Milky Way core, Moon, pole")
             LabeledSwitch("Red night mode", red, { vm.toggleRed() }, "Keeps your eyes dark-adapted")

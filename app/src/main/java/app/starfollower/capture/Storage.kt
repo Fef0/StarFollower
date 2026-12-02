@@ -129,6 +129,10 @@ class AppSettings(context: Context) {
     var maxCaptureTempC: Float
         get() = prefs.getFloat("maxCaptureTemp", 42f)
         set(v) = prefs.edit().putFloat("maxCaptureTemp", v).apply()
+    /** Night-vision viewfinder all the time (otherwise only while the focus panel is open). */
+    var nightViewfinder: Boolean
+        get() = prefs.getBoolean("nightvf", false)
+        set(v) = prefs.edit().putBoolean("nightvf", v).apply()
     var skyMap: Boolean
         get() = prefs.getBoolean("skymap", true)
         set(v) = prefs.edit().putBoolean("skymap", v).apply()
